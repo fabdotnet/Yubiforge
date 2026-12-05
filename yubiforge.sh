@@ -30,7 +30,7 @@ readonly SCRIPT_PATH SCRIPT_NAME
 # -----------------------------------------------------------------------------
 readonly FACTORY_USER_PIN="123456"
 readonly FACTORY_ADMIN_PIN="12345678"
-readonly YK_MIN_CURVE25519_FIRMWARE="5.2.3"   # also KDF and "cached" touch policies
+readonly YK_MIN_KDF_FIRMWARE="5.2.3"          # KDF and "cached" touch policies
 readonly S2K_MAX_COUNT=65011712               # highest encodable S2K iteration count
 readonly PASSPHRASE_ALPHABET="ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 readonly -a REQUIRED_PACKAGES=(gnupg gpg-agent scdaemon pcscd libccid yubikey-manager sq
@@ -55,10 +55,12 @@ OPT_DISABLE_OTP=0
 OPT_SIGNATURE_PIN=""         # always | once: PIN for every signature (empty: from the profile)
 OPT_DAILY_PIN=""             # operation | session: workstation PIN prompts (empty: from the profile)
 OPT_PROTECTION=""            # maximum | high | standard (empty: stored profile, menu or maximum)
-OPT_CARD_URL=""
-OPT_CARD_LANG="en"
-OPT_CARD_NAME=1
+OPT_CARD_URL=""             # public key URL on the card (empty: none)
+OPT_CARD_LANG=""            # cardholder language on the card (empty: none)
+OPT_CARD_HOLDER=0           # 1: write the cardholder name and login (e-mail) on the card
 OPT_DEST=""
+OPT_BACKUP_PASSPHRASE_FILE=""  # backup / restore / revoke / workstation: password of the backup archive
+OPT_NEW_BACKUP_PASSPHRASE=0  # backup: do not reuse the backup password of this session
 OPT_FROM=""
 OPT_REASON=""                # revoke / rotate: compromised | superseded | no-longer-used
 OPT_YES=0
@@ -82,7 +84,8 @@ OPT_GIT=0                    # workstation: configure git to sign commits and ta
 KEY_NAME=""
 KEY_EMAIL=""
 KEY_ALIASES=()
-KEY_ALGO="auto"              # auto | ed25519 | rsa4096
+KEY_ALGO="rsa4096"           # the only algorithm (NSA CNSA 1.0); recorded in params.conf
+KEY_PREFERENCES="cnsa"       # cnsa: AES-256 and SHA-512/384 only | broad: also AES-192/128 and SHA-256
 KEY_SUBKEY_EXPIRE="2y"
 KEY_PRIMARY_EXPIRE="5y"
 KEY_FPR=""
@@ -98,6 +101,7 @@ SECRET_PASSPHRASE=""
 SECRET_USER_PIN=""
 SECRET_ADMIN_PIN=""
 SECRET_RESET_CODE=""
+SECRET_BACKUP_PASSPHRASE=""  # password of the encrypted backup archives
 PASSPHRASE_ORIGIN=""         # random | typed | file (generate)
 
 # -----------------------------------------------------------------------------
@@ -111,6 +115,7 @@ STATE_FILE=""
 CARDS_LOG=""
 CLEANUP_DIRS=()
 BACKUP_SIGNED_WITH=""
+BACKUP_DIR=""                # backup folder given by --from, or opened from an archive
 CARD_SLOT_FPRS=""            # "sig enc aut" read from a card, "-" for an empty slot
 PROVISIONED_COUNT=0
 SESSION_SERIALS=()           # YubiKeys programmed by this run of 'yubikey'
@@ -141,6 +146,8 @@ ui_log()   { printf '%s\n' "$*" >>"$LOG_FILE" 2>/dev/null || true; }
 ui_info()  { printf '%s[*]%s %s\n' "$COLOR_BLUE" "$COLOR_RESET" "$*" >&2; ui_log "INFO $*"; }
 ui_ok()    { printf '%s[ok]%s %s\n' "$COLOR_GREEN" "$COLOR_RESET" "$*" >&2; ui_log "OK $*"; }
 ui_warn()  { printf '%s[!]%s %s\n' "$COLOR_YELLOW" "$COLOR_RESET" "$*" >&2; ui_log "WARN $*"; }
+# A whole line in red: a choice that is allowed but advised against.
+ui_alert() { printf '%s[!!] %s%s\n' "$COLOR_RED" "$*" "$COLOR_RESET" >&2; ui_log "ALERT $*"; }
 ui_die()   { printf '%s[x]%s %s\n' "$COLOR_RED" "$COLOR_RESET" "$*" >&2; ui_log "ERROR $*"; exit 1; }
 ui_title() { printf '\n%s== %s ==%s\n' "$COLOR_BLUE" "$*" "$COLOR_RESET" >&2; }
 
@@ -165,6 +172,15 @@ ui_confirm() {
   ((OPT_YES)) && return 0
   read -r -p "$question [y/N] " reply </dev/tty || return 1
   [[ $reply =~ ^[yY]([eE][sS])?$ ]]
+}
+
+# Yes/no question whose default (Enter) is YES: used where "yes" is the most
+# secure choice (random passphrase, backup password, PINs); always "yes" with -y.
+ui_confirm_default_yes() {
+  local question=$1 reply
+  ((OPT_YES)) && return 0
+  read -r -p "$question [Y/n] " reply </dev/tty || return 1
+  [[ -z $reply || $reply =~ ^[yY]([eE][sS])?$ ]]
 }
 
 # Free-text question (not bypassed by -y); prints the answer.
@@ -329,6 +345,7 @@ state_write() {
     printf 'PROTECTION=%s\n' "$KEY_PROTECTION"
     printf 'YUBIKEYS=%s\n' "$KEY_YUBIKEY_COUNT"
     printf 'OLDEST_FIRMWARE=%s\n' "$KEY_OLDEST_FIRMWARE"
+    printf 'PREFERENCES=%s\n' "$KEY_PREFERENCES"
     printf 'FPR=%s\n' "$KEY_FPR"
     printf 'CREATED=%s\n' "${KEY_CREATED:-$(util_utc_now)}"
     printf 'UPDATED=%s\n' "$(util_utc_now)"
@@ -356,6 +373,7 @@ state_read() {  # state_read FILE
       PROTECTION)     KEY_PROTECTION=$value ;;
       YUBIKEYS)       KEY_YUBIKEY_COUNT=$value ;;
       OLDEST_FIRMWARE) KEY_OLDEST_FIRMWARE=$value ;;
+      PREFERENCES)    KEY_PREFERENCES=$value ;;
     esac
   done <"$state_file"
   [[ $KEY_FPR =~ ^[0-9A-F]{40}$ ]] || ui_die "Invalid fingerprint in $state_file"
@@ -390,17 +408,21 @@ guard_offline() {
 # Hardened GnuPG configuration
 # =============================================================================
 gpgconf_hardened_content() {
+  local cipher_list="AES256" digest_list="SHA512 SHA384"
+  if [[ $KEY_PREFERENCES == broad ]]; then cipher_list="AES256 AES192 AES" digest_list="SHA512 SHA384 SHA256"; fi
   cat <<CONF
 # Hardened gpg.conf — YubiForge $VERSION
 #
 # --- Algorithms -----------------------------------------------------------
 # Preferences published in the key and used locally. No AEAD/OCB (GnuPG 2.4
 # LibrePGP-only format): readable by every OpenPGP implementation.
-personal-cipher-preferences AES256 AES192 AES
-personal-digest-preferences SHA512 SHA384 SHA256
+# Profile "$KEY_PREFERENCES": "cnsa" keeps AES-256 and SHA-512/384 only (NSA CNSA
+# 1.0 and 2.0); "broad" (--no-cnsa) also accepts AES-192/128 and SHA-256.
+personal-cipher-preferences $cipher_list
+personal-digest-preferences $digest_list
 personal-compress-preferences ZLIB BZIP2 ZIP Uncompressed
-default-preference-list SHA512 SHA384 SHA256 AES256 AES192 AES ZLIB BZIP2 ZIP Uncompressed
-default-new-key-algo ed25519/cert,sign+cv25519/encr
+default-preference-list $digest_list $cipher_list ZLIB BZIP2 ZIP Uncompressed
+default-new-key-algo rsa4096/cert,sign+rsa4096/encr
 # Digest for certifications and self-signatures
 cert-digest-algo SHA512
 # Symmetric protection: iterated+salted S2K, SHA-512, AES-256, max iterations
@@ -541,7 +563,6 @@ validate_key_parameters() {
       fi
     done
   done
-  [[ $KEY_ALGO =~ ^(auto|ed25519|rsa4096)$ ]] || ui_die "--algo: auto, ed25519 or rsa4096"
   validate_duration "$KEY_SUBKEY_EXPIRE"  || ui_die "Invalid --expire: $KEY_SUBKEY_EXPIRE"
   validate_duration "$KEY_PRIMARY_EXPIRE" || ui_die "Invalid --primary-expire: $KEY_PRIMARY_EXPIRE"
   if [[ $KEY_SUBKEY_EXPIRE == never ]]; then
@@ -562,7 +583,7 @@ secret_load_passphrase_file() {
 secret_new_passphrase() {
   local confirmation
   if [[ -n $OPT_PASSPHRASE_FILE ]]; then secret_load_passphrase_file; PASSPHRASE_ORIGIN="file"; return 0; fi
-  if ui_confirm "Generate a random passphrase (150 bits, recommended)?"; then
+  if ui_confirm_default_yes "Generate a random passphrase (150 bits, recommended)?"; then
     PASSPHRASE_ORIGIN=random
     SECRET_PASSPHRASE=$(util_generate_passphrase)
     printf '\n  Key passphrase:  %s%s%s\n\n' "$COLOR_GREEN" "$SECRET_PASSPHRASE" "$COLOR_RESET" >/dev/tty
@@ -651,15 +672,19 @@ secret_write_sheet() {
       printf 'Reset code     : %s\n' "$SECRET_RESET_CODE"
       printf '                 (unblocks the user PIN, without the admin PIN)\n'
     fi
+    if [[ -s $(backup_password_file) ]]; then
+      printf 'Backup password: %s\n' "$(head -n1 "$(backup_password_file)")"
+      printf '                 (opens the archives yubiforge-backup-*%s)\n' "$BACKUP_ARCHIVE_SUFFIX"
+    fi
     printf '\nYubiKeys programmed in another session have the PINs of that session.\n'
     printf 'Copy this sheet by hand, or onto a SECOND encrypted medium kept in another\n'
     printf 'place than the backup; then "%s wipe" erases it from this machine.\n' "$SCRIPT_NAME"
     printf 'Printing it writes a copy to the print spool (/var/spool/cups) and often\n'
     printf 'to the printer memory: if you print, empty them afterwards.\n'
     printf '\nBefore using a backup, check that it comes from this key:\n'
-    printf '  gpg --verify SHA256SUMS.sig SHA256SUMS   (in the backup folder, after\n'
-    printf '  importing keys/public-key.asc): "Good signature" and the primary key\n'
-    printf '  fingerprint above.\n'
+    printf '  gpg --verify SHA256SUMS.sig SHA256SUMS   (in the opened backup folder,\n'
+    printf '  after importing keys/public-key.asc): "Good signature" and the primary\n'
+    printf '  key fingerprint above.\n'
 
   } >"$sheet_file"
   chmod 600 "$sheet_file"
@@ -686,7 +711,7 @@ secret_ask_pins() {
       printf '  over NFC). Answer "n" to type your own PINs: any characters, user PIN 6 to\n'
       printf '  127, admin PIN 8 to 127.\n\n'
     } >&2
-    ui_confirm "Generate random PINs (8-digit PIN, 12-digit admin PIN)?"
+    ui_confirm_default_yes "Generate random PINs (8-digit PIN, 12-digit admin PIN)?"
   }; then
     SECRET_USER_PIN=$(util_random_string 0-9 8)
     SECRET_ADMIN_PIN=$(util_random_string 0-9 12)
@@ -1105,15 +1130,15 @@ entropy_collect_all() {
 
 # =============================================================================
 # YubiKey: detection, compatibility, inspection
-#   Firmware cannot be upgraded. OpenPGP on YubiKey 5: RSA up to 4096 on every
-#   firmware; Curve25519, KDF and "cached" touch policies from 5.2.3 on.
+#   Firmware cannot be upgraded. OpenPGP on YubiKey 4/5: RSA up to 4096 on
+#   every firmware; KDF and "cached" touch policies from 5.2.3 on.
 # =============================================================================
-yk_supports() {  # yk_supports FIRMWARE ed25519|rsa4096|kdf|cached
+yk_supports() {  # yk_supports FIRMWARE rsa4096|kdf|cached
   local firmware=$1 feature=$2
   case $feature in
-    rsa4096)            util_version_ge "$firmware" 4.0.0 ;;
-    ed25519|kdf|cached) util_version_ge "$firmware" "$YK_MIN_CURVE25519_FIRMWARE" ;;
-    *)                  return 1 ;;
+    rsa4096)    util_version_ge "$firmware" 4.0.0 ;;
+    kdf|cached) util_version_ge "$firmware" "$YK_MIN_KDF_FIRMWARE" ;;
+    *)          return 1 ;;
   esac
 }
 
@@ -1145,7 +1170,7 @@ yk_print_advisories() {  # yk_print_advisories FIRMWARE
   fi
   if util_version_ge "$firmware" 5.0.0 && ! util_version_ge "$firmware" 5.7.0; then
     ui_info "Firmware $firmware: affected by EUCLEAK (YSA-2024-03), an ECDSA side channel requiring physical access."
-    ui_info "  Ed25519/Cv25519 and RSA keys do not use ECDSA: not affected."
+    ui_info "  RSA keys do not use ECDSA: YubiForge keys are not affected."
   fi
   return 0
 }
@@ -1178,10 +1203,7 @@ yk_inspect_card() {  # yk_inspect_card SERIAL ; returns 1 if unreadable
     [[ $slot_index =~ ^[123]$ ]] || continue
     case $algorithm_id in
       1)  slot_algorithms[slot_index - 1]="RSA $key_parameter" ;;
-      22) slot_algorithms[slot_index - 1]="Ed25519" ;;
-      18) slot_algorithms[slot_index - 1]="ECDH ${key_parameter:-cv25519}" ;;
-      19) slot_algorithms[slot_index - 1]="ECDSA $key_parameter" ;;
-      *)  slot_algorithms[slot_index - 1]="algorithm $algorithm_id $key_parameter" ;;
+      *)  slot_algorithms[slot_index - 1]="elliptic curve (algorithm $algorithm_id $key_parameter)" ;;
     esac
   done < <(grep '^keyattr:' <<<"$card_status")
   # Colon format: "name:GIVEN_NAME:SURNAME:"
@@ -1450,13 +1472,10 @@ summary_confirm() {
   if ((KEY_YUBIKEY_COUNT >= 2)); then summary_record GOOD "YubiKeys planned" "$KEY_YUBIKEY_COUNT"
   else summary_record FAIR "YubiKeys planned" "$KEY_YUBIKEY_COUNT" "single point of failure: plan a second one"; fi
   if [[ -n $KEY_OLDEST_FIRMWARE ]]; then summary_record GOOD "Oldest YubiKey" "firmware $KEY_OLDEST_FIRMWARE"
-  elif [[ $KEY_ALGO == ed25519 ]]; then summary_record WEAK "Oldest YubiKey" "unknown" "ed25519 fails on firmware < $YK_MIN_CURVE25519_FIRMWARE"
-  else summary_record FAIR "Oldest YubiKey" "unknown" "rsa4096 fits any YubiKey"; fi
-
-  case $KEY_ALGO in
-    ed25519) summary_record GOOD "Algorithm" "ed25519 (Ed25519 + Cv25519)" ;;
-    rsa4096) summary_record GOOD "Algorithm" "rsa4096 (RSA 4096 bits)" ;;
-  esac
+  else summary_record INFO "Oldest YubiKey" "unknown (RSA 4096 fits any YubiKey 4/5)"; fi
+  summary_record GOOD "Algorithm" "RSA 4096 bits (NSA CNSA 1.0)"
+  if [[ $KEY_PREFERENCES == broad ]]; then summary_record FAIR "Preferences" "broad (--no-cnsa)" "AES-128/192 and SHA-256 accepted as fallbacks"
+  else summary_record GOOD "Preferences" "CNSA (AES-256, SHA-512/384 only)"; fi
   summary_rate_validity "Primary key validity" "$KEY_PRIMARY_EXPIRE" 5
   summary_rate_validity "Subkey validity" "$KEY_SUBKEY_EXPIRE" 3
 
@@ -1485,89 +1504,22 @@ summary_confirm() {
 }
 
 # =============================================================================
-# Algorithm choice
+# Algorithm: RSA 4096 only (NSA CNSA 1.0, the interim suite until post-quantum
+# YubiKeys exist; not affected by EUCLEAK, which targets ECDSA). The connected
+# YubiKeys are scanned to record the oldest firmware (KDF, cached touch).
 # =============================================================================
-algo_menu() {  # algo_menu RECOMMENDED OLDEST_FIRMWARE(or empty)
-  local recommended=$1 oldest_firmware=$2 default_choice=2 ed25519_allowed=1 reply
-  if [[ -n $oldest_firmware ]] && ! yk_supports "$oldest_firmware" ed25519; then ed25519_allowed=0; fi
-  if [[ $recommended == ed25519 ]]; then default_choice=1; fi
-  {
-    printf '\n  Key algorithm (identical on every YubiKey):\n\n'
-    printf '   1) ed25519   Ed25519 (signing, authentication) + Cv25519 (encryption)\n'
-    printf '                + modern, fast, short keys and signatures, ~128-bit security\n'
-    printf '                - YubiKey: firmware >= %s required on ALL keys\n' "$YK_MIN_CURVE25519_FIRMWARE"
-    printf '                - software: GnuPG >= 2.1 (2014), OpenSSH >= 6.5; a few very old tools lack it\n'
-    printf '   2) rsa4096   RSA 4096 bits for the 3 subkeys\n'
-    printf '                + compatible with ALL YubiKey 4 and 5 and all OpenPGP / SSH software\n'
-    printf '                + safe: well-proven algorithm, ~140-bit security\n'
-    printf '                - slower on the YubiKey (~1 s per signature), larger keys and signatures\n\n'
-    printf '  Not offered: RSA 2048 (too little long-term margin), NIST P-256/P-384 and brainpool\n'
-    printf '  curves (ECDSA, affected by EUCLEAK on firmware < 5.7), Ed448 (not on YubiKeys).\n\n'
-  } >&2
-  if ((!ed25519_allowed)); then
-    printf '  %s1) is INCOMPATIBLE with a connected YubiKey (firmware %s).%s\n' \
-      "$COLOR_YELLOW" "$oldest_firmware" "$COLOR_RESET" >&2
-  elif [[ -z $oldest_firmware ]]; then
-    printf '  %sYubiKey firmware unknown (none connected): 2) is the safe choice.%s\n' "$COLOR_YELLOW" "$COLOR_RESET" >&2
-  fi
-  while :; do
-    reply=$(ui_prompt "  Your choice [$default_choice]: ") || ui_die "No terminal to choose the algorithm (use --algo)"
-    reply=${reply:-$default_choice}
-    case $reply in
-      1|ed25519)
-        if ((ed25519_allowed)); then KEY_ALGO=ed25519; break; fi
-        ui_warn "Not possible: a connected YubiKey has firmware $oldest_firmware." ;;
-      2|rsa4096)
-        KEY_ALGO=rsa4096
-        break ;;
-      *)
-        ui_warn "Answer 1 or 2." ;;
-    esac
-  done
-  ui_ok "Selected algorithm: $KEY_ALGO"
-}
-
-# Resolves "auto" and checks the choice against the connected YubiKeys.
-# Recommended: ed25519 if every connected YubiKey has firmware >= 5.2.3,
-# rsa4096 if one is older or if none is connected.
 algo_resolve() {
-  local scan_lines="" oldest_firmware="" recommended
+  local scan_lines="" oldest_firmware=""
   if command -v ykman >/dev/null; then scan_lines=$(yk_scan); fi
   if [[ -n $scan_lines ]]; then
     oldest_firmware=$(yk_oldest_firmware <<<"$scan_lines")
     KEY_OLDEST_FIRMWARE=$oldest_firmware
     ui_info "Connected YubiKeys: $(cut -d'|' -f1,2 <<<"$scan_lines" | tr '|' '@' | tr '\n' ' ')(oldest firmware: $oldest_firmware)"
-    if [[ -n $KEY_YUBIKEY_COUNT ]] && (($(grep -c . <<<"$scan_lines") < KEY_YUBIKEY_COUNT)); then
-      ui_info "Not all $KEY_YUBIKEY_COUNT YubiKeys are connected: make sure the oldest one is."
-    fi
-    if yk_supports "$oldest_firmware" ed25519; then recommended=ed25519; else recommended=rsa4096; fi
   else
-    ui_info "No YubiKey connected: firmware unknown."
-    recommended=rsa4096
+    ui_info "No YubiKey connected: firmware unknown (RSA 4096 fits any YubiKey 4/5)."
   fi
-
-  if [[ $KEY_ALGO == auto ]]; then
-    if ((OPT_YES)); then
-      KEY_ALGO=$recommended
-      ui_ok "--algo auto: $KEY_ALGO selected"
-    else
-      algo_menu "$recommended" "$oldest_firmware"
-    fi
-  fi
-
-  if [[ $KEY_ALGO == ed25519 ]]; then
-    if [[ -n $oldest_firmware ]] && ! yk_supports "$oldest_firmware" ed25519; then
-      ui_die "Firmware $oldest_firmware < $YK_MIN_CURVE25519_FIRMWARE: ed25519 is not supported by this YubiKey. Use --algo rsa4096."
-    fi
-    if [[ -z $oldest_firmware ]]; then
-      ui_warn "ed25519 requires firmware >= $YK_MIN_CURVE25519_FIRMWARE on ALL your YubiKeys (check: '$SCRIPT_NAME cards')."
-      if ((!OPT_YES)); then
-        ui_confirm "Do all your YubiKeys have firmware >= $YK_MIN_CURVE25519_FIRMWARE?" \
-          || ui_die "Aborted: connect your YubiKeys and run '$SCRIPT_NAME cards', or choose rsa4096."
-      fi
-    fi
-  fi
-  return 0
+  KEY_ALGO=rsa4096
+  ui_ok "Algorithm: RSA 4096 bits (NSA CNSA 1.0; not affected by EUCLEAK, which targets ECDSA only)"
 }
 
 # =============================================================================
@@ -1618,9 +1570,9 @@ audit_preference_ids() {  # audit_preference_ids PACKET_DUMP PREFERENCE_NAME
 
 audit_key() {
   local public_key_file="$EXPORT_DIR/public-key.asc" colon_listing packet_dump signature_summary now_epoch
-  local primary_length primary_algorithm primary_expiry primary_capabilities primary_curve
+  local primary_length primary_algorithm primary_expiry primary_capabilities
   local capability subkey_count subkey_line subkey_validity subkey_length subkey_algorithm
-  local subkey_expiry subkey_capabilities subkey_curve hash_preferences cipher_preferences
+  local subkey_expiry subkey_capabilities hash_preferences cipher_preferences
   local wrapped_file symkey_line envelope_dump revocation_count sq_output
 
   AUDIT_REPORT="" AUDIT_WARN_COUNT=0 AUDIT_FAIL_COUNT=0
@@ -1630,17 +1582,12 @@ audit_key() {
   colon_listing=$(gpg --with-colons --fixed-list-mode --list-keys "$KEY_FPR" 2>/dev/null)
 
   # Primary key: Certify only, strong algorithm.
-  IFS=: read -r _ _ primary_length primary_algorithm _ _ primary_expiry _ _ _ _ primary_capabilities _ _ _ _ primary_curve _ \
+  IFS=: read -r _ _ primary_length primary_algorithm _ _ primary_expiry _ _ _ _ primary_capabilities _ _ _ _ _ \
     < <(grep '^pub:' <<<"$colon_listing")
   if [[ ${primary_capabilities//[A-Z]/} == c ]]; then audit_record OK "Primary: Certify usage only"
   else audit_record FAIL "Primary: usages '${primary_capabilities//[A-Z]/}' (expected: c only)"; fi
-  case $primary_algorithm in
-    22) if [[ $primary_curve == ed25519 ]]; then audit_record OK "Primary: Ed25519"
-        else audit_record WARN "Primary: curve $primary_curve"; fi ;;
-    1)  if ((primary_length >= 4096)); then audit_record OK "Primary: RSA $primary_length"
-        else audit_record WARN "Primary: RSA $primary_length (< 4096)"; fi ;;
-    *)  audit_record WARN "Primary: unexpected algorithm $primary_algorithm" ;;
-  esac
+  if [[ $primary_algorithm == 1 ]] && ((primary_length >= 4096)); then audit_record OK "Primary: RSA $primary_length"
+  else audit_record FAIL "Primary: algorithm $primary_algorithm ($primary_length bits), expected RSA 4096"; fi
   if [[ -z $primary_expiry ]]; then audit_record WARN "Primary: no expiration (recommended: 2y, extended with 'renew')"
   else audit_record OK "Primary: expires on $(date -d "@$primary_expiry" +%F)"; fi
 
@@ -1651,19 +1598,11 @@ audit_key() {
     else audit_record FAIL "No valid '$capability' subkey"; fi
   done
   while IFS= read -r subkey_line; do
-    IFS=: read -r _ subkey_validity subkey_length subkey_algorithm _ _ subkey_expiry _ _ _ _ subkey_capabilities _ _ _ _ subkey_curve _ \
+    IFS=: read -r _ subkey_validity subkey_length subkey_algorithm _ _ subkey_expiry _ _ _ _ subkey_capabilities _ _ _ _ _ \
       <<<"$subkey_line"
     [[ $subkey_validity =~ [erd] ]] && continue
-    case $subkey_algorithm in
-      22|18)
-        if [[ $subkey_curve == ed25519 || $subkey_curve == cv25519 ]]; then audit_record OK "Subkey $subkey_capabilities: $subkey_curve"
-        else audit_record WARN "Subkey $subkey_capabilities: curve $subkey_curve"; fi ;;
-      1)
-        if ((subkey_length >= 3072)); then audit_record OK "Subkey $subkey_capabilities: RSA $subkey_length"
-        else audit_record FAIL "Subkey $subkey_capabilities: RSA $subkey_length too short"; fi ;;
-      *)
-        audit_record WARN "Subkey $subkey_capabilities: algorithm $subkey_algorithm" ;;
-    esac
+    if [[ $subkey_algorithm == 1 ]] && ((subkey_length >= 4096)); then audit_record OK "Subkey $subkey_capabilities: RSA $subkey_length"
+    else audit_record FAIL "Subkey $subkey_capabilities: algorithm $subkey_algorithm ($subkey_length bits), expected RSA 4096"; fi
     if [[ -z $subkey_expiry ]]; then
       audit_record WARN "Subkey $subkey_capabilities: no expiration"
     elif ((subkey_expiry - now_epoch > 3 * 366 * 86400)); then
@@ -1698,9 +1637,16 @@ audit_key() {
   hash_preferences=$(audit_preference_ids "$packet_dump" pref-hash-algos)
   cipher_preferences=$(audit_preference_ids "$packet_dump" pref-sym-algos)
   if [[ " $hash_preferences" =~ \ (1|2|3)\  ]]; then audit_record FAIL "Digest preferences include MD5/SHA-1/RIPEMD ($hash_preferences)"
-  else audit_record OK "Digest preferences: SHA-512/384/256 only (ids $hash_preferences)"; fi
+  elif [[ $hash_preferences =~ ^(9\ )?10\ $ ]]; then audit_record OK "Digest preferences: SHA-512/384 only (CNSA; ids $hash_preferences)"
+  else audit_record OK "Digest preferences: SHA-512/384/256 (broad; ids $hash_preferences)"; fi
   if [[ " $cipher_preferences" =~ \ (1|2|3)\  ]]; then audit_record FAIL "Cipher preferences include IDEA/3DES/CAST5 ($cipher_preferences)"
-  else audit_record OK "Cipher preferences: AES-256/192/128 only (ids $cipher_preferences)"; fi
+  elif [[ $cipher_preferences == "9 " ]]; then audit_record OK "Cipher preferences: AES-256 only (CNSA; ids $cipher_preferences)"
+  else audit_record OK "Cipher preferences: AES-256/192/128 (broad; ids $cipher_preferences)"; fi
+  if [[ $primary_algorithm == 1 ]] && ((primary_length >= 3072)); then
+    audit_record OK "Algorithm: RSA $primary_length, in NSA CNSA 1.0 (interim until post-quantum)"
+  else
+    audit_record FAIL "Algorithm: not RSA >= 3072, not in NSA CNSA 1.0"
+  fi
   if grep -q 'features: 01)' <<<"$packet_dump"; then audit_record OK "Advertised features: MDC only (no LibrePGP AEAD)"
   else audit_record WARN "Advertised features: $(grep -m1 -o 'features: [0-9A-F]*' <<<"$packet_dump")"; fi
 
@@ -1899,11 +1845,18 @@ provision_confirm_erase() {  # provision_confirm_erase SERIAL CONTENT_READABLE
   return 1
 }
 
-# Cardholder name, language, login and public key URL.
+# Optional cardholder data: name and login (--card-holder), language (--lang),
+# public key URL (--url). Anyone can read them WITHOUT the PIN, so nothing is
+# written by default: a lost YubiKey does not tell who owns it. They play no
+# part in signing, decryption or SSH (the card is found by its fingerprints).
 provision_card_attributes() {
   local ascii_name surname given_name answer_spec
+  if ((!OPT_CARD_HOLDER)) && [[ -z $OPT_CARD_LANG && -z $OPT_CARD_URL ]]; then
+    ui_ok "No cardholder data written: the YubiKey does not reveal who owns it"
+    return 0
+  fi
   answer_spec=$(gpg_answer cardedit.prompt admin)$'\n'
-  if ((OPT_CARD_NAME)); then
+  if ((OPT_CARD_HOLDER)); then
     ascii_name=$(iconv -f UTF-8 -t ASCII//TRANSLIT <<<"$KEY_NAME" 2>/dev/null | tr -cd 'A-Za-z0-9 .-' || true)
     surname=${ascii_name##* }
     given_name=${ascii_name% *}
@@ -1911,11 +1864,13 @@ provision_card_attributes() {
     answer_spec+=$(gpg_answer cardedit.prompt name)$'\n'
     answer_spec+=$(gpg_answer keygen.smartcard.surname "$surname")$'\n'
     answer_spec+=$(gpg_answer keygen.smartcard.givenname "$given_name")$'\n'
+    answer_spec+=$(gpg_answer cardedit.prompt login)$'\n'
+    answer_spec+=$(gpg_answer cardedit.change_login "$KEY_EMAIL")$'\n'
   fi
-  answer_spec+=$(gpg_answer cardedit.prompt lang)$'\n'
-  answer_spec+=$(gpg_answer cardedit.change_lang "$OPT_CARD_LANG")$'\n'
-  answer_spec+=$(gpg_answer cardedit.prompt login)$'\n'
-  answer_spec+=$(gpg_answer cardedit.change_login "$KEY_EMAIL")$'\n'
+  if [[ -n $OPT_CARD_LANG ]]; then
+    answer_spec+=$(gpg_answer cardedit.prompt lang)$'\n'
+    answer_spec+=$(gpg_answer cardedit.change_lang "$OPT_CARD_LANG")$'\n'
+  fi
   if [[ -n $OPT_CARD_URL ]]; then
     answer_spec+=$(gpg_answer cardedit.prompt url)$'\n'
     answer_spec+=$(gpg_answer cardedit.change_url "$OPT_CARD_URL")$'\n'
@@ -1962,9 +1917,7 @@ provision_yubikey() {  # provision_yubikey INDEX [TOTAL] ; returns 0 even when t
   ui_info "YubiKey $serial, firmware $firmware"
   grep -q 'OpenPGP' <<<"$device_info" || ui_die "No OpenPGP application on $serial"
   yk_print_advisories "$firmware"
-  if [[ $KEY_ALGO == ed25519 ]] && ! yk_supports "$firmware" ed25519; then
-    ui_die "Firmware $firmware: ed25519/cv25519 requires >= $YK_MIN_CURVE25519_FIRMWARE. This key cannot go on this YubiKey: regenerate with --algo rsa4096 (or use a newer YubiKey)."
-  fi
+  yk_supports "$firmware" rsa4096 || ui_die "Firmware $firmware: no RSA 4096 on this YubiKey (YubiKey 4 or 5 needed)."
   if ((use_kdf)) && ! yk_supports "$firmware" kdf; then
     ui_warn "Firmware $firmware: KDF not supported, skipped"
     use_kdf=0
@@ -2021,7 +1974,7 @@ provision_yubikey() {  # provision_yubikey INDEX [TOTAL] ; returns 0 even when t
   fi
   ui_ok "PINs changed"
 
-  ui_title "YubiKey $serial: cardholder information"
+  ui_title "YubiKey $serial: cardholder data"
   provision_card_attributes
 
   ui_title "YubiKey $serial: subkey transfer"
@@ -2213,9 +2166,6 @@ gpg --import secret.gpg          # asks for the passphrase
 gpg -K                           # "sec" (not "sec#"): the primary key is back
 gpg --export-secret-keys > /dev/null   # asks for the passphrase; must succeed
 \`\`\`
-If that last command says "Bad passphrase" although the passphrase is right
-(GnuPG 2.4.8 on Ubuntu 26.04 sometimes fails to convert imported cv25519
-subkeys), start again in a new GNUPGHOME, or use Debian 13.
 Then export the keys and rebuild a backup folder (or run 'generate' again for
 a new key if you prefer to retire this one).
 
@@ -2269,7 +2219,7 @@ See \`daily-config/README.txt\`. When switching YubiKeys:
 ~/$SCRIPT_NAME renew --expire 2y                  # new self-signatures, exports and audit
 ~/$SCRIPT_NAME backup --dest <encrypted media>   # the old backup keeps the old dates
 \`\`\`
-Then publish the new \`keys/public-key.asc\` (keyserver, WKD, contacts) and import
+Then send the new \`keys/public-key.asc\` to your contacts (and wherever you shared it) and import
 it on every workstation. Expiration is a property of the public key: the
 YubiKeys do not need reprogramming.
 README
@@ -2415,7 +2365,7 @@ cmd_entropy() {
 }
 
 cmd_cards() {
-  local scan_lines serial firmware model oldest_firmware oldest_yubikey
+  local scan_lines serial firmware model
   util_require_commands ykman
   ui_title "Compatibility of connected YubiKeys"
   scan_lines=$(yk_scan)
@@ -2424,24 +2374,16 @@ cmd_cards() {
     ui_info "No YubiKey detected. Plug them in (all at once, or one after another, re-running 'cards')."
     return 0
   fi
-  printf '  %s %s %s %s %s %s %s\n' "$(ui_pad Serial 10)" "$(ui_pad Firmware 9)" "$(ui_pad Model 24)" \
-    "$(ui_pad Ed25519 8)" "$(ui_pad RSA4096 8)" "$(ui_pad KDF 4)" "Cached touch" >&2
+  printf '  %s %s %s %s %s %s\n' "$(ui_pad Serial 10)" "$(ui_pad Firmware 9)" "$(ui_pad Model 24)" \
+    "$(ui_pad RSA4096 8)" "$(ui_pad KDF 4)" "Cached touch" >&2
   while IFS='|' read -r serial firmware model _; do
-    printf '  %s %s %s %s %s %s %s\n' "$(ui_pad "$serial" 10)" "$(ui_pad "$firmware" 9)" "$(ui_pad "$model" 24)" \
-      "$(ui_pad "$(yk_yes_no "$firmware" ed25519)" 8)" "$(ui_pad "$(yk_yes_no "$firmware" rsa4096)" 8)" \
+    printf '  %s %s %s %s %s %s\n' "$(ui_pad "$serial" 10)" "$(ui_pad "$firmware" 9)" "$(ui_pad "$model" 24)" \
+      "$(ui_pad "$(yk_yes_no "$firmware" rsa4096)" 8)" \
       "$(ui_pad "$(yk_yes_no "$firmware" kdf)" 4)" "$(yk_yes_no "$firmware" cached)" >&2
     yk_print_advisories "$firmware"
   done <<<"$scan_lines"
-  oldest_firmware=$(yk_oldest_firmware <<<"$scan_lines")
-  oldest_yubikey=$(awk -F'|' -v oldest="$oldest_firmware" '$2 == oldest { print $1 " (" $3 ")"; exit }' <<<"$scan_lines")
   echo >&2
-  if yk_supports "$oldest_firmware" ed25519; then
-    ui_ok "All these YubiKeys support Curve25519: recommended algorithm ed25519"
-  else
-    ui_warn "YubiKey $oldest_yubikey has firmware $oldest_firmware (< $YK_MIN_CURVE25519_FIRMWARE): no Curve25519."
-    ui_warn "Since all YubiKeys receive the SAME subkeys, use --algo rsa4096."
-  fi
-  ui_info "Remember the YubiKeys that are not connected: the oldest one dictates the algorithm."
+  ui_info "Every YubiKey receives the same RSA 4096 subkeys."
 
   if [[ $(grep -c . <<<"$scan_lines") -ne 1 ]]; then
     ui_info "To see the keys already present, connect one YubiKey at a time and re-run 'cards'."
@@ -2480,7 +2422,7 @@ cmd_generate() {
   ui_title "YubiKeys"
   yubikey_plan
 
-  ui_title "Algorithm (decided by the oldest YubiKey)"
+  ui_title "Algorithm"
   algo_resolve
 
   ui_title "Protection level"
@@ -2496,11 +2438,7 @@ cmd_generate() {
   gpgconf_write_generation "$GNUPG_HOME_DIR"
   secret_new_passphrase
 
-  if [[ $KEY_ALGO == ed25519 ]]; then
-    primary_algorithm=ed25519 sign_algorithm=ed25519 encrypt_algorithm=cv25519
-  else
-    primary_algorithm=rsa4096 sign_algorithm=rsa4096 encrypt_algorithm=rsa4096
-  fi
+  primary_algorithm=rsa4096 sign_algorithm=rsa4096 encrypt_algorithm=rsa4096
 
   ui_title "Generation"
   gpg_with_passphrase --quick-generate-key "$KEY_NAME <$KEY_EMAIL>" "$primary_algorithm" cert "$KEY_PRIMARY_EXPIRE" 2>>"$LOG_FILE"
@@ -2717,6 +2655,109 @@ backup_sign() {  # backup_sign BUNDLE_DIR
   gpg --batch --verify "$bundle_dir/SHA256SUMS.sig" "$bundle_dir/SHA256SUMS" >>"$LOG_FILE" 2>&1
 }
 
+# =============================================================================
+# Encrypted backup archive. The backup folder is built in RAM, then packed
+# (tar.gz) and encrypted with its own password: AES-256, iterated SHA-512 S2K
+# (maximum count), integrity protected. Nothing in it (identity, YubiKey
+# serial numbers, revocation certificates) is readable without the password.
+# =============================================================================
+readonly BACKUP_ARCHIVE_SUFFIX=".tar.gz.gpg"
+
+backup_password_file() { printf '%s/backup-passphrase' "$OPT_WORKDIR"; }
+
+secret_read_backup_passphrase_file() {
+  [[ -f $OPT_BACKUP_PASSPHRASE_FILE ]] || ui_die "File not found: $OPT_BACKUP_PASSPHRASE_FILE"
+  IFS= read -r SECRET_BACKUP_PASSPHRASE <"$OPT_BACKUP_PASSPHRASE_FILE" || true
+  [[ -n $SECRET_BACKUP_PASSPHRASE ]] || ui_die "Empty backup password in $OPT_BACKUP_PASSPHRASE_FILE"
+}
+
+# Password for a new archive: --backup-passphrase-file, else the one already
+# used in this session (kept in the RAM working directory, erased by 'wipe'),
+# else a random one (recommended) or one typed by the user.
+secret_backup_passphrase_for_backup() {
+  local stored_file confirmation
+  stored_file=$(backup_password_file)
+  if [[ -n $OPT_BACKUP_PASSPHRASE_FILE ]]; then
+    secret_read_backup_passphrase_file
+  elif ((!OPT_NEW_BACKUP_PASSPHRASE)) && [[ -s $stored_file ]]; then
+    IFS= read -r SECRET_BACKUP_PASSPHRASE <"$stored_file" || true
+    ui_info "Same backup password as the previous backup of this session (--new-backup-passphrase for another one)"
+  else
+    { : </dev/tty; } 2>/dev/null || ui_die "No terminal to choose the backup password: use --backup-passphrase-file"
+    if ui_confirm_default_yes "Generate a random backup password (150 bits, recommended)?"; then
+      SECRET_BACKUP_PASSPHRASE=$(util_generate_passphrase)
+      printf '\n  Backup password:  %s%s%s\n\n' "$COLOR_GREEN" "$SECRET_BACKUP_PASSPHRASE" "$COLOR_RESET" >/dev/tty
+      printf '  Write it down NOW, apart from the backup: without it the backup cannot be opened.\n' >/dev/tty
+      while :; do
+        confirmation=$(ui_read_secret "  Type it again to confirm: ")
+        [[ $confirmation == "$SECRET_BACKUP_PASSPHRASE" ]] && break
+        ui_warn "Does not match, try again."
+      done
+      ui_clear_screen
+    else
+      ui_info "Choose it long and unpredictable (e.g. 6 or more random words)."
+      while :; do
+        SECRET_BACKUP_PASSPHRASE=$(ui_read_secret "Backup password (at least 20 characters): ")
+        if ((${#SECRET_BACKUP_PASSPHRASE} < 20)); then ui_warn "Too short."; continue; fi
+        confirmation=$(ui_read_secret "Confirm: ")
+        [[ $confirmation == "$SECRET_BACKUP_PASSPHRASE" ]] && break
+        ui_warn "Does not match."
+      done
+    fi
+  fi
+  printf '%s\n' "$SECRET_BACKUP_PASSPHRASE" >"$stored_file"
+  chmod 600 "$stored_file"
+}
+
+# Password to open an archive: --backup-passphrase-file, else already known, else typed.
+secret_backup_passphrase_for_opening() {
+  if [[ -n $OPT_BACKUP_PASSPHRASE_FILE ]]; then secret_read_backup_passphrase_file
+  elif [[ -z $SECRET_BACKUP_PASSPHRASE ]]; then SECRET_BACKUP_PASSPHRASE=$(ui_read_secret "Backup password: "); fi
+}
+
+# gpg with the backup password on file descriptor 3 (never on disk or in argv).
+gpg_with_backup_passphrase() {
+  gpg --batch --pinentry-mode loopback --passphrase-fd 3 "$@" 3< <(printf '%s' "$SECRET_BACKUP_PASSPHRASE")
+}
+
+# The secrets sheets of this session get the backup password.
+secret_sheet_add_backup_password() {
+  local sheet_file
+  for sheet_file in "$OPT_WORKDIR"/secrets-*.txt; do
+    grep -qF "Backup password: $SECRET_BACKUP_PASSPHRASE" "$sheet_file" && continue
+    printf '\nBackup password: %s\n                 (opens the archives yubiforge-backup-*%s, from %s)\n' \
+      "$SECRET_BACKUP_PASSPHRASE" "$BACKUP_ARCHIVE_SUFFIX" "$(util_utc_now)" >>"$sheet_file"
+  done
+}
+
+# Sets BACKUP_DIR from --from: a backup folder, or an encrypted archive opened
+# in RAM (under PARENT_DIRECTORY, removed at exit).
+backup_open() {  # backup_open PATH PARENT_DIRECTORY
+  local backup_path=$1 parent_directory=$2 opened_dir decrypt_home
+  local -a top_dirs
+  if [[ -d $backup_path ]]; then
+    BACKUP_DIR=$(readlink -f "$backup_path")
+    return 0
+  fi
+  [[ -f $backup_path ]] || ui_die "Backup not found: $backup_path"
+  secret_backup_passphrase_for_opening
+  opened_dir=$(mktemp -d -p "$parent_directory" opened-backup.XXXXXX)
+  CLEANUP_DIRS+=("$opened_dir")
+  decrypt_home="$opened_dir/.gnupg"
+  install -m 700 -d "$decrypt_home"
+  if ! GNUPGHOME=$decrypt_home gpg_with_backup_passphrase --decrypt "$backup_path" 2>>"$LOG_FILE" \
+       | tar -xz -C "$opened_dir" --no-same-owner 2>>"$LOG_FILE"; then
+    GNUPGHOME=$decrypt_home gpgconf --kill all >/dev/null 2>&1 || true
+    ui_die "Cannot open $backup_path: wrong backup password, or not a YubiForge backup archive."
+  fi
+  GNUPGHOME=$decrypt_home gpgconf --kill all >/dev/null 2>&1 || true
+  rm -rf -- "$decrypt_home"
+  mapfile -t top_dirs < <(find "$opened_dir" -mindepth 1 -maxdepth 1 -type d -name 'yubiforge-*')
+  ((${#top_dirs[@]} == 1)) || ui_die "$backup_path does not hold exactly one YubiForge backup folder"
+  BACKUP_DIR=${top_dirs[0]}
+  ui_ok "Backup archive opened in RAM"
+}
+
 # Warns when the backup destination is not on an encrypted (dm-crypt) volume.
 backup_check_destination() {  # backup_check_destination DIRECTORY
   local source_device
@@ -2731,8 +2772,8 @@ backup_check_destination() {  # backup_check_destination DIRECTORY
   elif lsblk -n -s -o TYPE "$source_device" 2>/dev/null | grep -qx crypt; then
     ui_ok "Destination on an encrypted volume ($source_device)"
   else
-    ui_warn "The destination ($source_device) is NOT on an encrypted volume: anyone finding it can read the"
-    ui_warn "revocation certificates (and revoke the key) and the public data. Use an encrypted medium (LUKS)."
+    ui_info "The destination ($source_device) is not on an encrypted volume: the archive itself is encrypted;"
+    ui_info "an encrypted medium (LUKS) would add a second layer."
   fi
 }
 
@@ -2791,14 +2832,21 @@ backup_verify() {  # backup_verify DIRECTORY [ALLOW_MISSING]; KEY_FPR must be re
 }
 
 cmd_backup() {
-  local bundle_dir file_path report_file
+  local bundle_dir file_path report_file staging_dir stamp archive_file readme_file member_count
   [[ -n $OPT_DEST ]] || ui_die "--dest DIRECTORY is required"
   workdir_init
   state_load
   [[ -d $OPT_DEST ]] || ui_die "Destination not found: $OPT_DEST"
   backup_check_destination "$OPT_DEST"
-  bundle_dir="$OPT_DEST/yubiforge-${KEY_FPR: -16}-$(date +%Y%m%d-%H%M%S)"
-  [[ ! -e $bundle_dir ]] || ui_die "Already exists: $bundle_dir"
+  stamp=$(date +%Y%m%d-%H%M%S)
+  archive_file="$OPT_DEST/yubiforge-backup-$stamp$BACKUP_ARCHIVE_SUFFIX"
+  readme_file="$OPT_DEST/yubiforge-backup-$stamp.README.txt"
+  [[ ! -e $archive_file ]] || ui_die "Already exists: $archive_file"
+  secret_backup_passphrase_for_backup
+  # The folder is built in RAM; only the encrypted archive reaches the destination.
+  staging_dir=$(mktemp -d -p "$TMPDIR" backup.XXXXXX)
+  CLEANUP_DIRS+=("$staging_dir")
+  bundle_dir="$staging_dir/yubiforge-${KEY_FPR: -16}-$stamp"
   mkdir -p "$bundle_dir"/{keys,config,tools}
 
   for file_path in "$EXPORT_DIR"/*.asc "$EXPORT_DIR/paperkey.txt" "$EXPORT_DIR/ownertrust.txt" "$EXPORT_DIR/ssh-public-key.pub"; do
@@ -2826,60 +2874,66 @@ cmd_backup() {
   # shellcheck disable=SC2094  # SHA256SUMS is excluded from the list it is written to
   (cd "$bundle_dir" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum >SHA256SUMS)
   if ! backup_sign "$bundle_dir"; then
-    rm -rf -- "$bundle_dir"
     ui_die "The backup could not be signed (wrong passphrase?): nothing was written."
   fi
-  chmod -R go-rwx "$bundle_dir"
+  member_count=$(find "$bundle_dir" -type f | wc -l)
+  if ! tar -C "$staging_dir" -czf - "${bundle_dir##*/}" | gpg_with_backup_passphrase --symmetric \
+       --cipher-algo AES256 --s2k-mode 3 --s2k-cipher-algo AES256 --s2k-digest-algo SHA512 \
+       --s2k-count "$S2K_MAX_COUNT" --compress-algo none --output "$archive_file" 2>>"$LOG_FILE"; then
+    rm -f -- "$archive_file"
+    ui_die "Could not write the encrypted archive (see $LOG_FILE): nothing was written."
+  fi
+  # The archive must open with the password and hold every file.
+  if [[ $(gpg_with_backup_passphrase --decrypt "$archive_file" 2>>"$LOG_FILE" | tar -tzf - 2>>"$LOG_FILE" | grep -cv '/$') != "$member_count" ]]; then
+    rm -f -- "$archive_file"
+    ui_die "The archive could not be read back (see $LOG_FILE): nothing was written."
+  fi
+  cat >"$readme_file" <<README_TEXT
+YubiForge backup archive (encrypted) — created on $(util_utc_now) by YubiForge $VERSION
+
+yubiforge-backup-$stamp$BACKUP_ARCHIVE_SUFFIX holds the backup folder of an OpenPGP
+key: secret keys (also protected by the key passphrase), revocation certificates,
+public key, YubiKeys, configuration, the script itself and a README with every
+procedure. It is encrypted with the BACKUP PASSWORD (see your secrets sheet):
+AES-256, iterated SHA-512 S2K.
+
+Open it OFFLINE, in RAM:
+  yubiforge.sh restore --from yubiforge-backup-$stamp$BACKUP_ARCHIVE_SUFFIX
+or by hand:
+  mkdir -m 700 /dev/shm/backup
+  gpg --decrypt yubiforge-backup-$stamp$BACKUP_ARCHIVE_SUFFIX | tar -xz -C /dev/shm/backup
+README_TEXT
+  rm -rf -- "$staging_dir"
+  chmod go-rwx "$archive_file" "$readme_file"
   sync
   touch "$OPT_WORKDIR/last-backup"
-  ui_ok "Backup created and signed with $BACKUP_SIGNED_WITH: $bundle_dir"
-  (cd "$bundle_dir" && find . -type f | sort) >&2
+  secret_sheet_add_backup_password
+  ui_ok "Backup created and signed with $BACKUP_SIGNED_WITH, encrypted with the backup password:"
+  ui_ok "  $archive_file ($member_count files)"
   for file_path in "$OPT_WORKDIR"/secrets-*.txt; do
     ui_warn "Not in the backup (on purpose): $file_path. Store it apart from the backup."
   done
   ui_info "When the work is done and the backup is safe: '$SCRIPT_NAME wipe' erases the working directory."
 }
 
-# Imports the secret keys and makes gpg-agent convert them at once. Imported
-# keys stay in OpenPGP form until first use; GnuPG 2.4.8 on Ubuntu 26.04
-# randomly fails that conversion for cv25519 subkeys ("Bad passphrase" with
-# the right passphrase). A full export converts and checks every key; on
-# failure the import is redone in an emptied key store (up to 5 times).
-# Returns 1 when the import fails, 2 when the conversion never succeeds.
+# Imports the secret keys (the passphrase is checked right after, by an export).
 restore_import_secret_keys() {  # restore_import_secret_keys OPENPGP_SECRET_KEYS_FILE
-  local secret_keys_file=$1 attempt
-  for attempt in 1 2 3 4 5; do
-    gpg_with_passphrase --import "$secret_keys_file" 2>>"$LOG_FILE" || return 1
-    if gpg_with_passphrase --export-secret-keys "$KEY_FPR" >/dev/null 2>>"$LOG_FILE" \
-      && ! grep -qs '(openpgp-private-key' "$GNUPG_HOME_DIR"/private-keys-v1.d/*.key; then
-      if ((attempt > 1)); then ui_info "Secret keys converted at import attempt $attempt (GnuPG conversion issue worked around)"; fi
-      return 0
-    fi
-    ui_log "Import attempt $attempt: the agent could not convert every key, retrying in an emptied key store"
-    gpgconf --kill gpg-agent
-    rm -f -- "$GNUPG_HOME_DIR"/private-keys-v1.d/*.key
-  done
-  return 2
-}
-
-restore_conversion_failure() {
-  ui_die "The keys were imported but gpg-agent could not convert them after 5 tries ($(gpg --version | head -n1)).
-    With the right passphrase this is a GnuPG issue (seen with GnuPG 2.4.8 on Ubuntu 26.04 for cv25519
-    subkeys): restore on Debian 13 instead. The backup itself is not damaged."
+  gpg_with_passphrase --import "$1" 2>>"$LOG_FILE"
 }
 
 cmd_restore() {
-  local source_dir secret_keys_file="" report_file unwrapped_file import_status
-  [[ -n $OPT_FROM ]] || ui_die "--from DIRECTORY is required"
-  source_dir=$(readlink -f "$OPT_FROM")
+  local source_dir secret_keys_file="" report_file unwrapped_file
+  [[ -n $OPT_FROM ]] || ui_die "--from BACKUP is required (archive $BACKUP_ARCHIVE_SUFFIX or folder)"
+  workdir_init
+  backup_open "$OPT_FROM" "$TMPDIR"
+  source_dir=$BACKUP_DIR
   if [[ -f $source_dir/keys/secret-keys.sym.asc ]]; then
     secret_keys_file="$source_dir/keys/secret-keys.sym.asc"
   elif [[ -f $source_dir/keys/secret-keys.asc ]]; then
     secret_keys_file="$source_dir/keys/secret-keys.asc"      # bundles from the first pre-release versions
   fi
-  [[ -f $source_dir/params.conf && -n $secret_keys_file ]] || ui_die "$source_dir is not a valid backup"
+  [[ -f $source_dir/params.conf && -n $secret_keys_file ]] || ui_die "$OPT_FROM is not a valid backup"
 
-  workdir_init
   guard_offline
   if workdir_has_key; then
     ((OPT_FORCE)) || ui_die "$OPT_WORKDIR already holds a key (--force to overwrite)"
@@ -2907,28 +2961,20 @@ cmd_restore() {
     unwrapped_file=$(mktemp -p "$TMPDIR" unwrapped.XXXXXX)
     gpg_with_passphrase --yes --decrypt --output "$unwrapped_file" "$secret_keys_file" 2>>"$LOG_FILE" \
       || { rm -f -- "$unwrapped_file"; ui_die "Decryption failed (wrong passphrase?)"; }
-    import_status=0
-    restore_import_secret_keys "$unwrapped_file" || import_status=$?
+    restore_import_secret_keys "$unwrapped_file" || { rm -f -- "$unwrapped_file"; ui_die "Import failed (see $LOG_FILE)"; }
     rm -f -- "$unwrapped_file"
-    # The passphrase already decrypted the backup: a conversion failure is not a wrong passphrase.
-    case $import_status in
-      0) ;;
-      2) restore_conversion_failure ;;
-      *) ui_die "Import failed (see $LOG_FILE)" ;;
-    esac
   else
-    import_status=0
-    restore_import_secret_keys "$secret_keys_file" || import_status=$?
-    case $import_status in
-      0) ;;
-      2) ui_warn "Wrong passphrase, or a GnuPG conversion issue (GnuPG 2.4.8 on Ubuntu 26.04)."; restore_conversion_failure ;;
-      *) ui_die "Import failed (wrong passphrase?)" ;;
-    esac
+    restore_import_secret_keys "$secret_keys_file" || ui_die "Import failed (wrong passphrase?)"
   fi
   gpg --import-ownertrust <"$source_dir/keys/ownertrust.txt" 2>>"$LOG_FILE"
   gpg --with-colons --list-secret-keys "$KEY_FPR" 2>/dev/null | grep -q '^sec:' || ui_die "Key $KEY_FPR was not restored"
   secret_verify_passphrase
   touch "$OPT_WORKDIR/last-backup"   # identical to the backup just loaded
+  # The next backups of this session reuse the password of the archive just opened.
+  if [[ -f $OPT_FROM && -n $SECRET_BACKUP_PASSPHRASE ]]; then
+    printf '%s\n' "$SECRET_BACKUP_PASSPHRASE" >"$(backup_password_file)"
+    chmod 600 "$(backup_password_file)"
+  fi
   ui_ok "Environment restored in $OPT_WORKDIR"
   gpg --list-secret-keys "$KEY_FPR" >&2
 }
@@ -2939,8 +2985,9 @@ cmd_revoke() {
   local source_dir="" certificate_file reason_code reason_tag revoke_home revoked_validity output_file reply
   workdir_init
   if [[ -n $OPT_FROM ]]; then
-    source_dir=$(readlink -f "$OPT_FROM")
-    [[ -f $source_dir/params.conf && -d $source_dir/keys ]] || ui_die "$source_dir is not a valid backup"
+    backup_open "$OPT_FROM" "$TMPDIR"
+    source_dir=$BACKUP_DIR
+    [[ -f $source_dir/params.conf && -d $source_dir/keys ]] || ui_die "$OPT_FROM is not a valid backup"
     state_read "$source_dir/params.conf"
     backup_verify "$source_dir"
     source_dir="$source_dir/keys"
@@ -2987,8 +3034,8 @@ cmd_revoke() {
     export_refresh_checksums
   fi
   ui_ok "Key revoked ($(revocation_reason_text "$OPT_REASON")): $output_file"
-  ui_info "Publish it now: keyserver (gpg --keyserver hkps://keys.openpgp.org --send-keys ${KEY_FPR: -16}"
-  ui_info "after importing it), WKD, website, and send it to your contacts; import it on every workstation."
+  ui_info "Send it now to your contacts (they must import it) and wherever you shared the key"
+  ui_info "(website, WKD, keyserver if you use one); import it on every workstation."
   ui_info "The YubiKeys can then be reset ('ykman openpgp reset') and reused."
 }
 
@@ -3042,8 +3089,7 @@ cmd_rotate() {
   ui_ok "${#revoked_indexes[@]} subkey(s) revoked ($(revocation_reason_text "$OPT_REASON"))"
 
   ui_title "New subkeys"
-  if [[ $KEY_ALGO == ed25519 ]]; then sign_algorithm=ed25519 encrypt_algorithm=cv25519
-  else sign_algorithm=rsa4096 encrypt_algorithm=rsa4096; fi
+  sign_algorithm=rsa4096 encrypt_algorithm=rsa4096
   gpg_with_passphrase --quick-add-key "$KEY_FPR" "$sign_algorithm" sign "$KEY_SUBKEY_EXPIRE" 2>>"$LOG_FILE"
   ui_ok "Sign subkey ($sign_algorithm)"
   gpg_with_passphrase --quick-add-key "$KEY_FPR" "$encrypt_algorithm" encr "$KEY_SUBKEY_EXPIRE" 2>>"$LOG_FILE"
@@ -3090,6 +3136,9 @@ cmd_wipe() {
   for leftover in "$OPT_WORKDIR"/secrets-*.txt; do
     ui_warn "Will be erased: $leftover (make sure it is printed or stored apart from the backup)"
   done
+  if [[ -s $(backup_password_file) ]]; then
+    ui_warn "Will be erased: the backup password of this session (make sure it is written down)"
+  fi
   ui_confirm "Erase $OPT_WORKDIR (secret keys, exports, logs) from this machine?" || ui_die "Aborted: nothing erased."
   gpgconf --homedir "$GNUPG_HOME_DIR" --kill all >/dev/null 2>&1 || true
   for leftover in "$OPT_WORKDIR"/card.* /dev/shm/yubiforge-inspect.* /dev/shm/yubiforge-rng.* /dev/shm/yubiforge-revoke.*; do
@@ -3141,13 +3190,17 @@ STEPS
 
 cmd_workstation() {
   local source_dir gnupg_dir saved_dir="" conf_file sudo_prefix="" pinentry_package gpgme_package shell_rc marker
-  local card_ok=0 attempt test_file import_home other_keys generated_dir
+  local card_ok=0 attempt test_file import_home other_keys generated_dir open_parent
   local -a packages
-  [[ -n $OPT_FROM ]] || ui_die "--from DIRECTORY is required (the backup folder, or a copy of its public files)"
+  [[ -n $OPT_FROM ]] || ui_die "--from BACKUP is required (archive $BACKUP_ARCHIVE_SUFFIX, folder, or a copy of its public files)"
   if ((EUID == 0)) && ((!OPT_FORCE)); then
     ui_die "Run it as the user who will use the YubiKey, not as root (sudo is used for the packages)."
   fi
-  source_dir=$(readlink -f "$OPT_FROM")
+  # An archive is opened in RAM; only its public files are used, then it is removed.
+  open_parent=$(mktemp -d -p /dev/shm yubiforge-ws.XXXXXX)
+  CLEANUP_DIRS+=("$open_parent")
+  backup_open "$OPT_FROM" "$open_parent"
+  source_dir=$BACKUP_DIR
   [[ -f $source_dir/params.conf && -f $source_dir/keys/public-key.asc ]] \
     || ui_die "$source_dir: params.conf or keys/public-key.asc missing"
   state_read "$source_dir/params.conf"
@@ -3366,15 +3419,24 @@ option changes, so that a setting is only relaxed knowingly.
    single YubiKey, losing it means restoring the offline backup on an offline
    machine before you can sign or decrypt again.
 
-3. Algorithm: the OLDEST YubiKey decides (generate --algo; default: menu)
-   Plug in your oldest YubiKey (or all of them) during 'generate'.
-   - ed25519 (Ed25519 + Cv25519): modern, fast, short keys and signatures;
-     needs firmware >= $YK_MIN_CURVE25519_FIRMWARE on EVERY YubiKey.
-   - rsa4096: works on every YubiKey 4/5 and with all software; slower on
-     the YubiKey (~1 s per signature), larger keys and signatures.
-   Without any YubiKey connected, rsa4096 is recommended (safe whatever the
-   firmware). The choice is permanent for this key. RSA 2048, NIST/brainpool
-   curves (ECDSA) and Ed448 are deliberately not offered.
+3. Algorithm: RSA 4096
+   In NSA CNSA 1.0 (RSA >= 3072), which the NSA advisory of December 2026
+   ("Immediate Actions to Push Toward Post-Quantum") keeps as the interim
+   choice for systems that cannot do post-quantum yet, such as YubiKeys.
+   Works on every YubiKey 4/5 and with all OpenPGP / SSH software; slower on
+   the YubiKey (~1 s per signature), larger keys and signatures. Not affected
+   by EUCLEAK: that side channel (YubiKey firmware < 5.7) targets ECDSA only.
+   Elliptic-curve keys are not offered: the advisory lists most curves among
+   the algorithms to replace, and the ones it keeps (P-384, P-521) use ECDSA
+   (EUCLEAK on firmware < 5.7, a random value for every signature).
+   Preferences (default "cnsa"): AES-256 and SHA-512/384 only, as in CNSA.
+   --no-cnsa also accepts AES-192/128 and SHA-256 as fallbacks for very old
+   correspondents' software.
+   Post-quantum: RSA does not resist a quantum computer. CNSA 2.0
+   asks for ML-KEM-1024 and ML-DSA-87, which no YubiKey supports yet. When
+   YubiKeys and OpenPGP do, generate a NEW key with them, publish it with a
+   transition statement signed by both keys, then revoke this one. Short
+   subkey validity (2 years) keeps that migration close.
 
 4. Protection level (--protection; default: maximum)
    - maximum: PIN + touch for every signature, decryption and SSH use. The
@@ -3400,6 +3462,10 @@ option changes, so that a setting is only relaxed knowingly.
      directory, in RAM: print it or store it on a SECOND encrypted medium,
      never next to the backup ('backup' does not copy it, 'wipe' erases it).
      --no-secrets-sheet: no sheet.
+   - Cardholder data (name, login, language, URL) is NOT written by default:
+     anyone can read it without the PIN, and a lost YubiKey would tell who
+     owns it. It plays no part in signing, decryption or SSH. --card-holder
+     writes the name and the login (e-mail); --lang and --url their fields.
    - KDF (on): PINs are hashed before reaching the YubiKey. --no-kdf only
      for very old tools.
    - --reset-code adds a third secret able to unblock the user PIN: handy,
@@ -3443,6 +3509,11 @@ option changes, so that a setting is only relaxed knowingly.
    key (procedure in the backup README; each line has a checksum). Four revocation
    certificates (compromised / superseded / no longer used / no reason) can
    revoke the key even without the passphrase: protect them as well.
+   A backup is ONE archive encrypted with its own password (random by
+   default, written on the secrets sheet; AES-256, iterated SHA-512 S2K):
+   nothing in it (identity, YubiKey serial numbers, revocation
+   certificates) is readable without it. Keep the password apart from the
+   backup: without it the backup cannot be opened.
    Every backup is signed by the signing subkey (with the YubiKey when it
    holds that subkey, else with the passphrase); 'restore', 'revoke' and
    'workstation' refuse a changed backup and check that the signer is your
@@ -3521,9 +3592,8 @@ generate:
   --name "First Last"    Name (required)
   --email ADDRESS        Primary address (required)
   --alias ADDRESS        Additional address (repeatable, or comma-separated list)
-  --algo ALGORITHM       auto (default: selection menu) | ed25519 | rsa4096
-                           ed25519: modern, fast; firmware >= $YK_MIN_CURVE25519_FIRMWARE on ALL YubiKeys
-                           rsa4096: compatible with every YubiKey and all software
+  (algorithm: RSA 4096, NSA CNSA 1.0, works on every YubiKey 4/5 and all software)
+  --no-cnsa              Preferences: also AES-192/128 and SHA-256 (default: AES-256, SHA-512/384)
   --expire DURATION      Subkey validity (default: asked, 1 to 10 years; $KEY_SUBKEY_EXPIRE with -y)
   --primary-expire DUR.  Primary key validity (default: asked, 2 to 20 years; $KEY_PRIMARY_EXPIRE with -y)
   --yubikeys N           Number of YubiKeys planned (default: asked, 2 with -y; at least 2 advised)
@@ -3553,21 +3623,27 @@ yubikey:
   --wipe                 -y mode: allow erasing a YubiKey that holds other keys
                          (without -y: the content is shown and 'ERASE <serial>' is required)
   --force                -y mode: reprogram a YubiKey that already holds this key
-  --url URL              Public key URL stored on the card
-  --lang CODE            Cardholder language (default: $OPT_CARD_LANG)
-  --no-card-name         Do not write the cardholder name to the card
+  --card-holder          Write the cardholder name and login (e-mail) on the card
+                         (default: nothing: anyone can read them without the PIN)
+  --lang CODE            Cardholder language on the card (default: none)
+  --url URL              Public key URL on the card (default: none)
   --no-secrets-sheet     Do not write the secrets sheet (passphrase + PINs, in RAM;
                          never copied by backup, erased by wipe)
 
-backup:   --dest DIR     Folder (mounted encrypted media) where the backup is created; it is
-                         signed with the YubiKey (PIN + touch) or the passphrase
-restore:  --from DIR     Backup folder to load; --force to overwrite
+backup:   --dest DIR     Where the backup is written: ONE encrypted archive
+                         yubiforge-backup-<date>.tar.gz.gpg (+ a README), signed inside with the
+                         YubiKey (PIN + touch) or the passphrase
+          --backup-passphrase-file F  Backup password (default: random, shown once, or typed;
+                         reused by the next backups of the session)
+          --new-backup-passphrase     Do not reuse the backup password of this session
+restore:  --from BACKUP  Backup archive (.tar.gz.gpg) or folder to load; --force to overwrite
+          --backup-passphrase-file F  Backup password (asked otherwise)
 rotate:   --reason R     compromised (default) | superseded | no-longer-used
 revoke:   --reason R     compromised | superseded | no-longer-used (asked otherwise)
           --from DIR     Use a backup folder instead of the working directory
           --dest DIR     Where to write the revoked public key (default: working directory)
 wipe:     --force        Erase even if something changed since the last backup
-workstation: --from DIR  Backup folder (only its public files are read)
+workstation: --from B   Backup archive or folder (opened in RAM, only its public files are read)
           --git          Sign git commits and tags with the key
           --daily-pin M  operation | session (default: as chosen at generate)
           --no-install   No apt (configuration only)
@@ -3595,8 +3671,8 @@ cli_parse() {
   local alias_address
   while (($#)); do
     case $1 in
-      --workdir|--name|--email|--alias|--aliases|--algo|--expire|--primary-expire|--passphrase-file|\
-      --pins-file|--count|--touch|--pin-retries|--url|--lang|--dest|--from|--entropy-bits|\
+      --workdir|--name|--email|--alias|--aliases|--expire|--primary-expire|--passphrase-file|\
+      --pins-file|--count|--touch|--pin-retries|--url|--lang|--dest|--from|--entropy-bits|--backup-passphrase-file|\
       --signature-pin|--daily-pin|--protection|--yubikeys|--reason)
         (($# >= 2)) || ui_die "Option $1 requires a value" ;;
     esac
@@ -3611,7 +3687,6 @@ cli_parse() {
           if [[ -n $alias_address ]]; then KEY_ALIASES+=("$alias_address"); fi
         done
         shift ;;
-      --algo)             KEY_ALGO=$2; shift ;;
       --expire)           KEY_SUBKEY_EXPIRE=$2; OPT_SUBKEY_EXPIRE_GIVEN=1; shift ;;
       --primary-expire)   KEY_PRIMARY_EXPIRE=$2; OPT_PRIMARY_EXPIRE_GIVEN=1; shift ;;
       --passphrase-file)  OPT_PASSPHRASE_FILE=$2; shift ;;
@@ -3628,15 +3703,18 @@ cli_parse() {
       --daily-pin)        OPT_DAILY_PIN=$2; shift ;;
       --url)              OPT_CARD_URL=$2; shift ;;
       --lang)             OPT_CARD_LANG=$2; shift ;;
-      --no-card-name)     OPT_CARD_NAME=0 ;;
+      --card-holder)      OPT_CARD_HOLDER=1 ;;
       --no-secrets-sheet) OPT_SECRETS_SHEET=0 ;;
       --git)              OPT_GIT=1 ;;
       --dest)             OPT_DEST=$2; shift ;;
+      --backup-passphrase-file) OPT_BACKUP_PASSPHRASE_FILE=$2; shift ;;
+      --new-backup-passphrase)  OPT_NEW_BACKUP_PASSPHRASE=1 ;;
       --from)             OPT_FROM=$2; shift ;;
       --reason)           OPT_REASON=$2; shift ;;
       --entropy-bits)     OPT_ENTROPY_BITS=$2; shift ;;
       --allow-online)     OPT_ALLOW_ONLINE=1 ;;
       --allow-swap)       OPT_ALLOW_SWAP=1 ;;
+      --no-cnsa)          KEY_PREFERENCES=broad ;;
       --wipe)             OPT_WIPE=1 ;;
       --no-install)       OPT_NO_INSTALL=1 ;;
       --no-rngtest)       OPT_RNGTEST=0 ;;
