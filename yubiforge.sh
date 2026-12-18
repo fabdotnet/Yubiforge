@@ -11,7 +11,7 @@
 #
 # Commands: guide | setup | entropy | cards | generate | audit | yubikey
 #           | backup | restore | renew | rotate | revoke | wipe | status
-#           | workstation (daily machine, connected, public key only)
+#           | alias | workstation (daily machine, connected, public key only)
 # Help:     ./yubiforge.sh --help
 # =============================================================================
 
@@ -20,7 +20,8 @@ umask 077
 shopt -s nullglob
 ulimit -c 0 2>/dev/null || true   # no core dump: a crash must not write secrets to disk
 
-readonly VERSION="1.0.0"
+readonly VERSION="1.0.2"
+readonly RELEASE_DATE="2026-12-05"        # an earlier system clock is certainly wrong
 SCRIPT_PATH=$(readlink -f "${BASH_SOURCE[0]}")
 SCRIPT_NAME=$(basename "$SCRIPT_PATH")
 readonly SCRIPT_PATH SCRIPT_NAME
@@ -76,7 +77,9 @@ OPT_SUBKEY_EXPIRE_GIVEN=0    # 1 when --expire was given
 OPT_PRIMARY_EXPIRE_GIVEN=0   # 1 when --primary-expire was given
 OPT_ENTROPY_BITS=256         # conservatively estimated bits to collect per source
 OPT_SECRETS_SHEET=1          # yubikey: write the secrets sheet (passphrase + PINs) in RAM
-OPT_GIT=0                    # workstation: configure git to sign commits and tags
+OPT_ALIAS_ADD=()             # alias: addresses to add
+OPT_ALIAS_REMOVE=()          # alias: addresses to revoke
+OPT_GIT=0                   # workstation: configure git to sign commits and tags
 
 # -----------------------------------------------------------------------------
 # Key parameters (from the command line for "generate", from params.conf otherwise)
@@ -242,10 +245,13 @@ util_version_ge() {  # util_version_ge VERSION MINIMUM
   [[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)" == "$2" ]]
 }
 
-# Unbiased random string: tr -dc rejects bytes outside the alphabet.
+# Unbiased random string from the kernel CSPRNG. /dev/random waits until the
+# CSPRNG is initialized, then never blocks (kernel >= 5.6). "tr -dc" REJECTS
+# the bytes outside the alphabet instead of a modulo: every kept character
+# comes from exactly one byte value, all equally likely (no modulo bias).
 util_random_string() {  # util_random_string ALPHABET LENGTH
   local alphabet=$1 length=$2 pool
-  pool=$(head -c 8192 /dev/urandom | LC_ALL=C tr -dc "$alphabet")
+  pool=$(head -c 8192 /dev/random | LC_ALL=C tr -dc "$alphabet")
   ((${#pool} >= length)) || ui_die "Not enough random data to build a string"
   printf '%s' "${pool:0:length}"
 }
@@ -284,6 +290,10 @@ util_is_online() { util_online_reason >/dev/null; }
 # Read from /proc/swaps: 'swapon' is in /usr/sbin, outside a user's PATH on Debian.
 util_swap_devices() { awk 'NR > 1 && $1 !~ /^\/dev\/zram/ { printf "%s%s", separator, $1; separator = " " }' /proc/swaps 2>/dev/null; }
 util_swap_active() { [[ -n "$(util_swap_devices)" ]]; }
+
+# Yama ptrace_scope 0 (Debian's default): any process of the same user can
+# read the memory of the others (passphrase, PINs). 1 limits it to descendants.
+util_ptrace_open() { [[ $(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || echo 1) == 0 ]]; }
 
 util_fs_type() { stat -f -c %T "$1" 2>/dev/null || echo "unknown"; }
 
@@ -387,12 +397,41 @@ state_load() {
 }
 
 # Offline steps refuse to run on a connected machine unless explicitly allowed.
+# Disconnects with NetworkManager: "networking off" stops every connection it
+# manages and "radio all off" turns Wi-Fi / WWAN off; NetworkManager stores
+# both states, so they are kept after a reboot. Returns 0 once offline.
+network_disconnect() {
+  local wait_seconds
+  # shellcheck disable=SC2024  # the log belongs to the user: only nmcli runs with sudo
+  nmcli networking off >>"$LOG_FILE" 2>&1 || sudo nmcli networking off >>"$LOG_FILE" 2>&1 \
+    || ui_warn "nmcli networking off failed (see $LOG_FILE)"
+  # shellcheck disable=SC2024  # same as above
+  nmcli radio all off >>"$LOG_FILE" 2>&1 || sudo nmcli radio all off >>"$LOG_FILE" 2>&1 || true
+  for wait_seconds in 1 2 3 4 5 6 7 8 9 10; do
+    util_is_online || break
+    sleep 1
+  done
+  ui_log "network_disconnect: waited ${wait_seconds}s"
+  if util_is_online; then
+    ui_warn "Still online ($(util_online_reason)): an interface NetworkManager does not manage? Unplug its cable."
+    return 1
+  fi
+  ui_ok "Offline: NetworkManager networking and radios off (kept after a reboot)."
+  ui_info "To reconnect later, for 'setup' or the daily use: nmcli networking on && nmcli radio all on"
+}
+
 guard_offline() {
   if ((!OPT_ALLOW_ONLINE)) && util_is_online; then
     ui_warn "The machine seems to be online ($(util_online_reason))."
-    ((OPT_YES)) && ui_die "Machine is online: disconnect the network (or pass --allow-online explicitly)."
-    ui_confirm "Continue anyway? (not recommended)" \
-      || ui_die "Aborted. Disconnect the network or use --allow-online."
+    ((OPT_YES)) && ui_die "Machine is online: disconnect the network (e.g. nmcli networking off && nmcli radio all off), or pass --allow-online explicitly."
+    if command -v nmcli >/dev/null \
+      && ui_confirm_default_yes "Disconnect now with NetworkManager ('nmcli networking off' + 'nmcli radio all off', kept after a reboot)?"; then
+      network_disconnect || true
+    fi
+    if util_is_online; then
+      ui_confirm "Continue anyway? (not recommended)" \
+        || ui_die "Aborted. Disconnect the network (cable AND Wi-Fi) or use --allow-online."
+    fi
   fi
   if util_swap_active; then
     if ((OPT_ALLOW_SWAP)); then
@@ -700,35 +739,66 @@ secret_type_twice() {  # secret_type_twice LABEL -> prints the secret
   printf '%s' "$first_entry"
 }
 
-secret_ask_pins() {
-  if [[ -n $OPT_PINS_FILE ]]; then
-    secret_read_pins_file
-  elif {
-    {
-      printf '\n  PINs: random digits are the recommended compromise. The YubiKey blocks the\n'
-      printf '  PIN after 3 wrong tries, so 8 random digits (3 chances in 100 million) are\n'
-      printf '  as safe as letters, and digits are easy to type everywhere (keypad, phone\n'
-      printf '  over NFC). Answer "n" to type your own PINs: any characters, user PIN 6 to\n'
-      printf '  127, admin PIN 8 to 127.\n\n'
-    } >&2
-    ui_confirm_default_yes "Generate random PINs (8-digit PIN, 12-digit admin PIN)?"
-  }; then
-    SECRET_USER_PIN=$(util_random_string 0-9 8)
-    SECRET_ADMIN_PIN=$(util_random_string 0-9 12)
-    if ((OPT_SET_RESET_CODE)); then SECRET_RESET_CODE=$(util_random_string 0-9 12); fi
-  else
-    SECRET_USER_PIN=$(secret_type_twice "User PIN (6 to 127 characters)")
-    SECRET_ADMIN_PIN=$(secret_type_twice "Admin PIN (8 to 127 characters)")
-    if ((OPT_SET_RESET_CODE)); then SECRET_RESET_CODE=$(secret_type_twice "Reset code (8 to 127 characters)"); fi
+# A user PIN that is too easy to guess in 3 tries: one repeated character,
+# or a run of consecutive digits (123456, 87654321...).
+secret_pin_is_trivial() {  # secret_pin_is_trivial PIN
+  local pin=$1
+  [[ $pin =~ ^(.)\1+$ ]] && return 0
+  [[ $pin =~ ^[0-9]+$ ]] || return 1
+  [[ 01234567890123456789 == *"$pin"* || 98765432109876543210 == *"$pin"* ]]
+}
+
+# One secret: random digits by default (Enter), or typed twice by the user.
+# RANDOM_KIND: "digits:N" (N random digits) or "150bits" (same format as the
+# random key passphrase: 6 groups of 5 characters from 32 symbols).
+secret_choose_pin() {  # secret_choose_pin LABEL RANDOM_KIND MINIMUM_LENGTH -> prints the PIN
+  local label=$1 random_kind=$2 minimum_length=$3 typed description
+  if [[ $random_kind == 150bits ]]; then description="150 bits, XXXXX-XXXXX-..."; else description="${random_kind#digits:} digits"; fi
+  if ui_confirm_default_yes "Generate a random $label ($description)?"; then
+    if [[ $random_kind == 150bits ]]; then util_generate_passphrase; return 0; fi
+    # A random user PIN that happens to be trivial (00000000, 12345678...) is drawn again.
+    while :; do
+      typed=$(util_random_string 0-9 "${random_kind#digits:}")
+      [[ $label == "user PIN" ]] && secret_pin_is_trivial "$typed" && continue
+      break
+    done
+    printf '%s' "$typed"
+    return 0
   fi
+  while :; do
+    typed=$(ui_read_secret "$label ($minimum_length to 127 characters): ")
+    if ((${#typed} < minimum_length || ${#typed} > 127)); then ui_warn "$label: $minimum_length to 127 characters."; continue; fi
+    if [[ $label == "user PIN" ]] && secret_pin_is_trivial "$typed"; then ui_warn "Too easy to guess: choose another one."; continue; fi
+    [[ $typed == "$(ui_read_secret "Confirm: ")" ]] && break
+    ui_warn "Entries do not match."
+  done
+  printf '%s' "$typed"
+}
+
+# User PIN, admin PIN and (with --reset-code) reset code: each one from
+# --pins-file when given there, otherwise random (default) or typed.
+secret_ask_pins() {
+  if [[ -n $OPT_PINS_FILE ]]; then secret_read_pins_file; fi
+  if [[ -z $SECRET_USER_PIN || -z $SECRET_ADMIN_PIN || (OPT_SET_RESET_CODE -eq 1 && -z $SECRET_RESET_CODE) ]]; then
+    {
+      printf '\n  PINs. User PIN (daily use): random digits are the recommended compromise:\n'
+      printf '  the YubiKey blocks it after 3 wrong tries, so 8 random digits leave 3\n'
+      printf '  chances in 100 million, and digits are easy to type (keypad, phone over NFC).\n'
+      printf '  Admin PIN and reset code (rarely typed): random ones have 150 bits, like the\n'
+      printf '  key passphrase, so they would resist even if the try counter were bypassed.\n'
+      printf '  Each one is chosen separately: answer "n" to type your own (any characters;\n'
+      printf '  user PIN 6 to 127, admin PIN 8 to 127). Random ones go on the secrets sheet.\n\n'
+    } >&2
+  fi
+  if [[ -z $SECRET_USER_PIN ]]; then SECRET_USER_PIN=$(secret_choose_pin "user PIN" digits:8 6); fi
+  if [[ -z $SECRET_ADMIN_PIN ]]; then SECRET_ADMIN_PIN=$(secret_choose_pin "admin PIN" 150bits 8); fi
+  if ((OPT_SET_RESET_CODE)) && [[ -z $SECRET_RESET_CODE ]]; then SECRET_RESET_CODE=$(secret_choose_pin "reset code" 150bits 8); fi
   ((${#SECRET_USER_PIN} >= 6 && ${#SECRET_USER_PIN} <= 127))   || ui_die "User PIN: 6 to 127 characters"
   ((${#SECRET_ADMIN_PIN} >= 8 && ${#SECRET_ADMIN_PIN} <= 127)) || ui_die "Admin PIN: 8 to 127 characters"
   [[ $SECRET_USER_PIN != "$FACTORY_USER_PIN" && $SECRET_ADMIN_PIN != "$FACTORY_ADMIN_PIN" ]] \
     || ui_die "Factory default PINs are not allowed"
   [[ $SECRET_USER_PIN != "$SECRET_ADMIN_PIN" ]] || ui_die "User PIN and admin PIN must differ"
-  if [[ $SECRET_USER_PIN =~ ^(.)\1+$ || $SECRET_USER_PIN == 12345678 || $SECRET_USER_PIN == 87654321 ]]; then
-    ui_die "Trivial user PIN"
-  fi
+  secret_pin_is_trivial "$SECRET_USER_PIN" && ui_die "Trivial user PIN"
   if ((OPT_SET_RESET_CODE)) && ((${#SECRET_RESET_CODE} < 8)); then
     ui_die "Reset code: at least 8 characters"
   fi
@@ -1341,7 +1411,8 @@ protection_resolve() {  # protection_resolve generate|yubikey
 }
 
 # =============================================================================
-# YubiKey planning (generate): how many YubiKeys, and the oldest one
+# YubiKey planning (generate): how many YubiKeys; one plugged in now adds its
+# hardware RNG to the entropy and has its firmware checked (KDF, cached touch)
 # =============================================================================
 yubikey_plan() {
   local reply
@@ -1362,9 +1433,10 @@ yubikey_plan() {
   fi
   if ((KEY_YUBIKEY_COUNT == 1)); then ui_warn "A single YubiKey is a single point of failure: a second one is strongly advised."
   else ui_ok "$KEY_YUBIKEY_COUNT YubiKeys planned"; fi
-  ui_info "The OLDEST YubiKey (lowest firmware) decides which algorithms are possible for all of them."
+  ui_info "A YubiKey plugged in now adds its hardware RNG to the entropy; its firmware is checked"
+  ui_info "(KDF and one-touch-for-15-s need >= $YK_MIN_KDF_FIRMWARE). RSA 4096 works on every YubiKey 4/5."
   if ((!OPT_YES)); then
-    ui_prompt "Plug in your OLDEST YubiKey now (or all of them), then press Enter (no YubiKey: rsa4096 is the safe choice)… " >/dev/null || true
+    ui_prompt "Plug in a YubiKey now (or all of them), then press Enter… " >/dev/null || true
   fi
   return 0
 }
@@ -1456,6 +1528,14 @@ summary_confirm() {
 
   if util_is_online; then summary_record WEAK "Machine" "ONLINE (--allow-online)" "the key is created on a machine reachable from outside"
   else summary_record GOOD "Machine" "offline"; fi
+  if util_ptrace_open; then summary_record FAIR "Process isolation" "ptrace_scope 0" "processes of your user can read each other's memory (sudo sysctl kernel.yama.ptrace_scope=1)"
+  else summary_record GOOD "Process isolation" "ptrace restricted"; fi
+  # The clock becomes the creation date of the key: a wrong one is permanent.
+  if (($(date -u +%s) < $(date -u -d "$RELEASE_DATE" +%s))); then
+    summary_record WEAK "Clock (UTC)" "$(date -u '+%F %H:%M')" "earlier than this YubiForge release: set it (sudo date -u -s 'YYYY-MM-DD HH:MM')"
+  else
+    summary_record INFO "Clock (UTC)" "$(date -u '+%F %H:%M')" "becomes the creation date of the key: check it"
+  fi
   if util_swap_active; then summary_record WEAK "Swap" "enabled (--allow-swap)" "secrets could be written to disk (sudo swapoff -a)"
   else summary_record GOOD "Swap" "disabled"; fi
   if [[ $(util_fs_type "$OPT_WORKDIR") == tmpfs ]]; then summary_record GOOD "Working directory" "in RAM ($OPT_WORKDIR)"
@@ -2305,7 +2385,7 @@ cmd_setup() {
     ui_info "Package installation skipped (--no-install)"
   else
     ui_title "Packages"
-    util_is_online || ui_die "No network: 'setup' must run BEFORE going offline (or use --no-install)"
+    util_is_online || ui_die "No network: 'setup' must run BEFORE going offline (reconnect: nmcli networking on && nmcli radio all on; or use --no-install)"
     ui_info "Installing: ${REQUIRED_PACKAGES[*]}"
     $sudo_prefix apt-get update
     $sudo_prefix env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${REQUIRED_PACKAGES[@]}"
@@ -2341,10 +2421,15 @@ cmd_setup() {
   else ui_ok "No swap"; fi
   if [[ $(util_fs_type /dev/shm) == tmpfs ]]; then ui_ok "/dev/shm is a tmpfs (work happens in RAM)"
   else ui_warn "/dev/shm is not a tmpfs"; fi
+  if util_ptrace_open; then ui_warn "ptrace_scope is 0: processes of your user can read each other's memory. Before 'generate': sudo sysctl kernel.yama.ptrace_scope=1"
+  else ui_ok "ptrace restricted (Yama ptrace_scope >= 1)"; fi
+  ui_info "Clock (UTC): $(date -u '+%F %H:%M') — it becomes the creation date of the key: check it once offline."
   if util_logout_erases_workdir; then
     ui_info "Logging out erases $OPT_WORKDIR (systemd RemoveIPC): stay logged in until 'backup' is done."
   fi
-  if util_is_online; then ui_info "Machine is online: expected for setup. Disconnect the network before 'generate'."
+  if util_is_online; then
+    ui_info "Machine is online: expected for setup. Disconnect it before 'generate' (which offers to do it):"
+    ui_info "  nmcli networking off && nmcli radio all off   (kept after a reboot), or unplug the cable and turn Wi-Fi off."
   else ui_ok "Machine is offline"; fi
 
   ui_title "YubiKey"
@@ -2536,6 +2621,73 @@ cmd_renew() {
   ui_info "Next steps: '$SCRIPT_NAME backup --dest <encrypted media>', then publish $EXPORT_DIR/public-key.asc"
   ui_logout_warning
   ui_info "The YubiKeys do not need reprogramming."
+}
+
+# Adds identities (e-mail addresses) to the key, or revokes some. A revoked
+# identity cannot be erased from the copies others already have: it shows as
+# revoked once they import the updated public key. The primary address stays.
+# The YubiKeys need no change (identities only live in the public key).
+cmd_alias() {
+  local alias_address existing kept_alias lowered
+  local -a kept_aliases=()
+  workdir_init
+  state_load
+  guard_offline
+  ((${#OPT_ALIAS_ADD[@]} + ${#OPT_ALIAS_REMOVE[@]})) || ui_die "Nothing to do: use --add ADDRESS and/or --remove ADDRESS"
+  for alias_address in "${OPT_ALIAS_ADD[@]}"; do
+    validate_email "$alias_address" || ui_die "Invalid address: $alias_address"
+    lowered=${alias_address,,}
+    [[ $lowered != "${KEY_EMAIL,,}" ]] || ui_die "$alias_address is already the primary address"
+    for existing in "${KEY_ALIASES[@]}"; do
+      [[ ${existing,,} != "$lowered" ]] || ui_die "$alias_address is already an identity of this key"
+    done
+  done
+  for alias_address in "${OPT_ALIAS_REMOVE[@]}"; do
+    [[ ${alias_address,,} != "${KEY_EMAIL,,}" ]] || ui_die "The primary address $KEY_EMAIL cannot be removed"
+    existing=""
+    for kept_alias in "${KEY_ALIASES[@]}"; do [[ ${kept_alias,,} == "${alias_address,,}" ]] && existing=$kept_alias; done
+    [[ -n $existing ]] || ui_die "$alias_address is not an alias of this key (aliases: ${KEY_ALIASES[*]:-none})"
+  done
+  ui_title "Identities of key $KEY_FPR"
+  for alias_address in "${OPT_ALIAS_ADD[@]}"; do ui_info "Add:    $KEY_NAME <$alias_address>"; done
+  for alias_address in "${OPT_ALIAS_REMOVE[@]}"; do ui_info "Revoke: $KEY_NAME <$alias_address> (stays visible as revoked)"; done
+  ui_confirm "Apply these changes?" || ui_die "Aborted: nothing was changed."
+  secret_ask_passphrase
+  secret_verify_passphrase
+
+  for alias_address in "${OPT_ALIAS_ADD[@]}"; do
+    gpg_with_passphrase --quick-add-uid "$KEY_FPR" "$KEY_NAME <$alias_address>" 2>>"$LOG_FILE" \
+      || ui_die "Could not add $alias_address (see $LOG_FILE)"
+    KEY_ALIASES+=("$alias_address")
+    ui_ok "Identity added: $alias_address"
+  done
+  for alias_address in "${OPT_ALIAS_REMOVE[@]}"; do
+    for kept_alias in "${KEY_ALIASES[@]}"; do
+      [[ ${kept_alias,,} == "${alias_address,,}" ]] && existing=$kept_alias
+    done
+    gpg_with_passphrase --quick-revoke-uid "$KEY_FPR" "$KEY_NAME <$existing>" 2>>"$LOG_FILE" \
+      || ui_die "Could not revoke $alias_address (see $LOG_FILE)"
+    ui_ok "Identity revoked: $existing"
+  done
+  for kept_alias in "${KEY_ALIASES[@]}"; do
+    lowered=${kept_alias,,}
+    existing=0
+    for alias_address in "${OPT_ALIAS_REMOVE[@]}"; do [[ ${alias_address,,} == "$lowered" ]] && existing=1; done
+    ((existing)) || kept_aliases+=("$kept_alias")
+  done
+  KEY_ALIASES=("${kept_aliases[@]}")
+  # The primary address stays the primary identity.
+  gpg_with_passphrase --quick-set-primary-uid "$KEY_FPR" "$KEY_NAME <$KEY_EMAIL>" 2>>"$LOG_FILE" || true
+  state_write
+  keygen_export_material
+  gpgconf --kill gpg-agent
+  audit_key || ui_warn "The audit reports issues: see above."
+  export_refresh_checksums
+  gpg --list-keys "$KEY_FPR" 2>/dev/null | grep -E '^uid' >&2 || true
+  ui_title "Next steps"
+  ui_info "1. '$SCRIPT_NAME backup --dest <encrypted media>' (the previous backup has the old identities)."
+  ui_info "2. Send $EXPORT_DIR/public-key.asc to your contacts and import it on every workstation."
+  ui_info "The YubiKeys need no change."
 }
 
 cmd_audit() {
@@ -3406,7 +3558,15 @@ option changes, so that a setting is only relaxed knowingly.
    OFFLINE (no default route): generate, yubikey, restore, renew. Secrets
    stay in RAM ($OPT_WORKDIR); an active swap is refused (sudo swapoff -a;
    --allow-swap to accept it); core dumps are disabled. Offline means no
-   default route and no network interface up with an address.
+   default route and no network interface up with an address. When the
+   machine is online, these commands offer to disconnect it with
+   NetworkManager ('nmcli networking off' + 'nmcli radio all off'): the
+   state is kept after a reboot; 'nmcli networking on && nmcli radio all
+   on' reconnects.
+   Before 'generate': check the clock (date -u; the key's creation date
+   comes from it, a date in the future makes the key unusable elsewhere) and
+   restrict ptrace (sudo sysctl kernel.yama.ptrace_scope=1; Debian allows
+   every process of your user to read the others' memory by default).
    'wipe' erases that directory once the backup is safe (it otherwise stays
    until the next reboot, or until logout: on Debian and Ubuntu, systemd
    erases the user's /dev/shm files when the last session ends, so stay
@@ -3451,10 +3611,16 @@ option changes, so that a setting is only relaxed knowingly.
    Fine tuning (one setting each): --touch, --signature-pin, --daily-pin.
 
 5. PINs (yubikey)
-   - Random 8-digit user PIN and 12-digit admin PIN: digits are the
-     recommended compromise. With 3 tries, 8 random digits leave 3 chances in
-     100 million, as good as letters, and digits are easy to type everywhere
-     (keypad, phone over NFC). Answering "n" lets you type your own PINs, any
+   - Each PIN is chosen separately: random by default (Enter), or typed
+     ("n"), e.g. a memorable user PIN and a random admin PIN.
+   - Random user PIN: 8 digits, the recommended compromise. With 3 tries,
+     8 random digits leave 3 chances in 100 million, as good as letters, and
+     digits are easy to type everywhere (keypad, phone over NFC).
+   - Random admin PIN and reset code: 150 bits (XXXXX-XXXXX-..., like the key
+     passphrase). They are rarely typed, and would still resist brute force if
+     an attack on the YubiKey ever bypassed the 3-try counter or extracted the
+     stored PIN hash. In that same case the user PIN is the weak link: a long
+     typed one (letters, 12+ characters) raises it too. Answering "n" lets you type your own PINs, any
      characters (--pins-file also works). After 3 wrong user PINs the PIN is
      blocked (the admin PIN unblocks it); after 3 wrong admin PINs only a
      reset of OpenPGP helps.
@@ -3541,6 +3707,15 @@ option changes, so that a setting is only relaxed knowingly.
    (--git), and explains the Thunderbird settings. The secret files of the
    backup are not read: copying only the public files to that machine is
    enough (see the backup README).
+
+13. E-mail addresses: 'alias'
+   'alias --add ADDRESS' adds an identity, 'alias --remove ADDRESS' revokes
+   one (offline, from the backup, with the passphrase). Every address of the
+   key is visible to whoever has the public key, and they link your
+   identities together: use separate keys for addresses that must not be
+   linked. A revoked address cannot be erased from copies already given:
+   it shows as revoked once the updated public key is imported. Then back
+   up and send the new public key; the YubiKeys need no change.
 GUIDE
 }
 
@@ -3559,13 +3734,14 @@ Commands:
   guide                 Security guide: what each choice changes
   setup      [ONLINE]   Install packages, enable pcscd, entropy diagnostics
   entropy               Entropy diagnostics (status) and collection (YubiKey RNG, keyboard, mouse)
-  cards                 Connected YubiKeys: firmware, algorithms, keys already present
+  cards                 Connected YubiKeys: firmware, capabilities, keys already present
   generate   [OFFLINE]  Generate the primary key (Certify) and the S/E/A subkeys
   audit                 Check the key against best practices
   yubikey    [OFFLINE]  Reset and program one or more YubiKeys
   backup                Create a complete backup folder (future rebuild)
   restore    [OFFLINE]  Load a backup into the working directory
   renew      [OFFLINE]  Extend the expiration (primary key and subkeys), refresh exports
+  alias      [OFFLINE]  Add (--add) or revoke (--remove) e-mail addresses of the key
   rotate     [OFFLINE]  Lost or stolen YubiKey: revoke the subkeys and create new ones
   revoke                Revoke the WHOLE key with a revocation certificate (no passphrase)
   wipe                  Erase the working directory from RAM (refused without a recent backup)
@@ -3610,7 +3786,8 @@ generate / yubikey:
 
 yubikey:
   --count N              Number of YubiKeys to program (default: number planned at generate)
-  --pins-file F          File with USER_PIN=…, ADMIN_PIN=…, RESET_CODE=…
+  --pins-file F          File with USER_PIN=…, ADMIN_PIN=…, RESET_CODE=… (missing ones are asked:
+                         random by default, or typed)
   --reset-code           Also set a reset code
   --pin-retries "P R A"  Retries for PIN / reset code / admin PIN
   --touch POLICY         Override: fixed | on | cached | cached-fixed | off
@@ -3642,6 +3819,8 @@ rotate:   --reason R     compromised (default) | superseded | no-longer-used
 revoke:   --reason R     compromised | superseded | no-longer-used (asked otherwise)
           --from DIR     Use a backup folder instead of the working directory
           --dest DIR     Where to write the revoked public key (default: working directory)
+alias:    --add ADDRESS  Add an e-mail address (repeatable, or a comma-separated list)
+          --remove ADDR. Revoke an alias (it stays visible as revoked; not the primary address)
 wipe:     --force        Erase even if something changed since the last backup
 workstation: --from B   Backup archive or folder (opened in RAM, only its public files are read)
           --git          Sign git commits and tags with the key
@@ -3652,7 +3831,7 @@ renew:    --expire DUR.  New subkey validity from today; --primary-expire DUR. f
 
 Typical workflow:
   $SCRIPT_NAME setup                                   # online machine
-  # --- disconnect the network, plug in ALL YubiKeys (at least the oldest) ---
+  # --- disconnect the network (cable AND Wi-Fi), sudo swapoff -a, plug in a YubiKey ---
   $SCRIPT_NAME guide
   $SCRIPT_NAME cards
   $SCRIPT_NAME generate --name "Alice Martin" --email alice@example.com \\
@@ -3671,7 +3850,7 @@ cli_parse() {
   local alias_address
   while (($#)); do
     case $1 in
-      --workdir|--name|--email|--alias|--aliases|--expire|--primary-expire|--passphrase-file|\
+      --workdir|--name|--email|--alias|--aliases|--add|--remove|--expire|--primary-expire|--passphrase-file|\
       --pins-file|--count|--touch|--pin-retries|--url|--lang|--dest|--from|--entropy-bits|--backup-passphrase-file|\
       --signature-pin|--daily-pin|--protection|--yubikeys|--reason)
         (($# >= 2)) || ui_die "Option $1 requires a value" ;;
@@ -3715,6 +3894,14 @@ cli_parse() {
       --allow-online)     OPT_ALLOW_ONLINE=1 ;;
       --allow-swap)       OPT_ALLOW_SWAP=1 ;;
       --no-cnsa)          KEY_PREFERENCES=broad ;;
+      --add|--remove)
+        IFS=',' read -r -a alias_list <<<"$2"
+        for alias_address in "${alias_list[@]}"; do
+          alias_address=${alias_address// /}
+          [[ -n $alias_address ]] || continue
+          if [[ $1 == --add ]]; then OPT_ALIAS_ADD+=("$alias_address"); else OPT_ALIAS_REMOVE+=("$alias_address"); fi
+        done
+        shift ;;
       --wipe)             OPT_WIPE=1 ;;
       --no-install)       OPT_NO_INSTALL=1 ;;
       --no-rngtest)       OPT_RNGTEST=0 ;;
@@ -3766,6 +3953,7 @@ main() {
     backup)   util_require_commands gpg; cmd_backup ;;
     restore)  util_require_commands gpg gpgconf; cmd_restore ;;
     renew)    util_require_commands gpg gpgconf; cmd_renew ;;
+    alias)    util_require_commands gpg gpgconf; cmd_alias ;;
     rotate)   util_require_commands gpg gpgconf; cmd_rotate ;;
     revoke)   util_require_commands gpg; cmd_revoke ;;
     wipe)     cmd_wipe ;;
