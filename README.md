@@ -97,6 +97,15 @@ clients), the daily configuration, the **public** key only (the subkeys stay on
 the YubiKey), SSH through gpg-agent, optional git signing (`--git`), and the
 Thunderbird steps (external GnuPG key).
 
+> **Warning**: with `--from <archive>`, the complete backup (encrypted secret
+> key, revocation certificates) is brought to a connected machine and the
+> backup password is typed there. To avoid this, copy only the public files of
+> the backup to that machine (`SHA256SUMS`, `SHA256SUMS.sig`, `params.conf`,
+> `keys/public-key.asc`, `keys/ssh-public-key.pub`,
+> `daily-config/scdaemon.conf` and `tools/yubiforge.sh`, keeping the folder
+> layout) and pass that folder to `--from`: the files are still checked against
+> the signed `SHA256SUMS`. See the README inside the backup.
+
 ## Commands
 
 | Command | Where | Purpose |
